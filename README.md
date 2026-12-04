@@ -95,7 +95,7 @@ python trae_checkin.py --check-devices   # 逐账号看续期身份 / 签到设�
 Copy-Item -Recurse .\astrbot\astrbot_plugin_trae_checkin "$env:USERPROFILE\.astrbot\data\plugins\"
 ```
 
-重载插件后，群里发 `/trae sub` 订阅通报，`/trae st` 看进度，`/trae qd` 立即签一轮，签完自动推「✅ 完成」或「⚠️ 未全部完成（附原因）」。加账号仍只能在客户端操作。详见 [astrbot/README.md](astrbot/README.md)。
+重载插件后，群里发 `/trae sub` 订阅通报（需要群主或管理员，私聊不限），`/trae st` 看进度，`/trae qd` 立即签一轮，`/trae reload` 重载插件，签完自动推「✅ 完成」或「⚠️ 未全部完成（附原因）」。加账号仍只能在客户端操作。详见 [astrbot/README.md](astrbot/README.md)。
 
 ## 目录
 

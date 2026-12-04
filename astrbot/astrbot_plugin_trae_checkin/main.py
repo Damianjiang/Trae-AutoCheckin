@@ -16,7 +16,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.message.message_event_result import MessageChain
 
 PLUGIN_NAME = "astrbot_plugin_trae_checkin"
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.1.0"
 BJ_TZ = timezone(timedelta(hours=8))
 
 HELP_TEXT = """🌿 Trae 自动签到助手
@@ -34,7 +34,10 @@ HELP_TEXT = """🌿 Trae 自动签到助手
 /trae test · 发一条测试消息
 /trae add · 怎么加账号
 /trae ping · 测接口连通
-/trae ver · 版本信息"""
+/trae reload · 重载本插件
+/trae ver · 版本信息
+
+群通报需要群主或管理员开，私聊随意。"""
 
 SUB_ALIASES = {
     "help": "help", "帮助": "help", "?": "help",
@@ -50,6 +53,7 @@ SUB_ALIASES = {
     "test": "test", "测试": "test",
     "ping": "ping", "连通": "ping",
     "add": "add", "添加账号": "add", "加号": "add",
+    "reload": "reload", "重载": "reload",
     "ver": "version", "version": "version", "版本": "version",
 }
 
@@ -380,6 +384,9 @@ class TraeCheckinPlugin(Star):
         return "✅ 定时签到已改为 %s，已写回面板配置" % result.get("time")
 
     async def _cmd_sub(self, event, args):
+        ok, why = await self._can_manage(event, "开通群通报")
+        if not ok:
+            return why
         umo = str(event.unified_msg_origin)
         targets = self.targets
         if umo in targets:
@@ -425,6 +432,9 @@ class TraeCheckinPlugin(Star):
         return "✅ 自动通报已%s" % ("打开" if want else "关闭")
 
     async def _cmd_test(self, event, args):
+        ok, why = await self._can_manage(event, "发送测试通报")
+        if not ok:
+            return why
         if not self.targets:
             return "先发 /trae sub 订阅当前会话。"
         await self._broadcast("🧪 这是一条测试通报。\n时间：%s\n会话数：%d" % (
@@ -450,6 +460,28 @@ class TraeCheckinPlugin(Star):
                 "4. 加完回这里发 /trae st 确认进度\n\n"
                 "为什么不让机器人加：refreshToken 与设备私钥必须和本机客户端一致，"
                 "远程填进去的换个设备就 20403。")
+
+    async def _cmd_reload(self, event, args):
+        if not self._allow_admin(event):
+            return "⛔ 只有机器人管理员能重载插件"
+        asyncio.create_task(self._reload_later(str(event.unified_msg_origin)))
+        return "🔄 正在重载插件，几秒后回一条结果。"
+
+    async def _reload_later(self, umo):
+        await asyncio.sleep(1)
+        ok, err = False, "插件管理器不可用"
+        try:
+            manager = getattr(self.context, "_star_manager", None)
+            if manager is not None:
+                ok, err = await manager.reload(PLUGIN_NAME)
+        except Exception as exc:                        # noqa: BLE001
+            ok, err = False, str(exc)
+        text = ("✅ 重载完成，插件 %s 已生效" % PLUGIN_VERSION if ok
+                else "❌ 重载失败：%s" % (err or "未知错误"))
+        try:
+            await self.context.send_message(umo, MessageChain().message(text))
+        except Exception as exc:                        # noqa: BLE001
+            logger.warning("Trae 重载结果发送失败：%s", exc)
 
     async def _cmd_version(self, event, args):
         panel = "未连接"
@@ -479,6 +511,41 @@ class TraeCheckinPlugin(Star):
         if bool(self._cfg("checkin_anyone", True)):
             return True
         return self._allow_admin(event)
+
+    async def _can_manage(self, event: AstrMessageEvent, action="这个操作"):
+        """群聊里要求群主/管理员；私聊不限；机器人管理员始终放行。"""
+        group_id = str(event.get_group_id() or "")
+        if not group_id:
+            return True, ""
+        if self._allow_admin(event):
+            return True, ""
+        sender = str(event.get_sender_id() or "")
+        group = getattr(event.message_obj, "group", None)
+        owner = str(getattr(group, "group_owner", "") or "") if group else ""
+        admins = [str(x) for x in (getattr(group, "group_admins", None) or [])] if group else []
+        if (owner and sender == owner) or sender in admins:
+            return True, ""
+        raw = getattr(event.message_obj, "raw_message", None)
+        sender_info = raw.get("sender") if isinstance(raw, dict) else None
+        if isinstance(sender_info, dict) and str(sender_info.get("role") or "") in ("owner", "admin"):
+            return True, ""
+        bot = getattr(event, "bot", None)
+        if bot is not None:
+            try:
+                info = await bot.call_action("get_group_member_info",
+                                             group_id=_as_id(group_id),
+                                             user_id=_as_id(sender), no_cache=True)
+                if isinstance(info, dict) and str(info.get("role") or "") in ("owner", "admin"):
+                    return True, ""
+            except Exception as exc:                    # noqa: BLE001
+                logger.debug("Trae 查询群成员身份失败：%s", exc)
+        return False, ("⛔ 群里%s需要群主或管理员权限，普通成员开会被当成骚扰。\n"
+                       "私聊我直接开就行。" % action)
+
+
+def _as_id(value):
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else text
 
 
 def _to_int(value, default):

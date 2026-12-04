@@ -30,9 +30,12 @@ Copy-Item -Recurse .\astrbot\astrbot_plugin_trae_checkin "$env:USERPROFILE\.astr
 | `/trae sub` / `unsub` / `subs` | 通报订阅 |
 | `/trae auto on\|off` | 自动通报开关（管理员） |
 | `/trae test` / `ping` / `ver` | 测试通报 / 连通 / 版本 |
+| `/trae reload` | 重载本插件（管理员） |
 | `/trae add` | 加账号说明（只能在客户端加） |
 
 `st` 也认 `status`、`状态`、`stut`；`qd` 也认 `checkin`、`签到`。
+
+群里开通报（`sub`）需要群主或群管理员，普通成员会被拒；私聊直接开。`/trae test` 同理，避免在别人的群里刷屏。
 
 通报三种情况：✅ 全部完成、⚠️ 有账号失败（附账号与原因）、❌ 签到进程起不来。`notify_on_success` / `notify_on_failure` 可单独关。
 
