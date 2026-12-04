@@ -1,0 +1,22 @@
+[Unit]
+Description=Trae 自动签到调度器
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 改成实际部署目录与运行用户
+WorkingDirectory=/opt/trae-checkin
+ExecStart=/usr/bin/python3 -u /opt/trae-checkin/trae_daemon.py
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUNBUFFERED=1
+Environment=TRAE_FORCE_IPV4=1
+Environment=TRAE_HTTP_TIMEOUT=12
+Restart=always
+RestartSec=30
+# 签到是纯文本进程，不需要 TTY / X11
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

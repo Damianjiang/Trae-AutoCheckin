@@ -2649,6 +2649,13 @@ class App(tk.Tk):
 
 def main():
     selftest = '--selftest' in sys.argv[1:]
+    # 无显示环境（服务器 / SSH / 无 X11）下 Tk 根本起不来，不要让它卡在那里：
+    # 直接告诉用户改用无界面调度器，别在界面上死等。
+    if os.name != 'nt' and not (os.getenv('DISPLAY') or os.getenv('WAYLAND_DISPLAY')):
+        print('当前环境没有图形显示（无 DISPLAY），桌面面板无法启动。')
+        print('服务器上请改用：python3 %s' % os.path.join(HERE, 'trae_daemon.py'))
+        print('只签一次：    python3 trae_daemon.py --once')
+        return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:

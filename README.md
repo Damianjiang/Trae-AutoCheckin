@@ -1,7 +1,7 @@
 # Trae 自动签到 · 多账号管理面板
 
 Trae（Trae CN / TRAE SOLO CN）每日签到、多账号管理、免客户端加号、一键换号。
-Windows 桌面面板 + 纯命令行两种用法，零第三方依赖，只要有 Python 3.8+。
+Windows 桌面面板 / 命令行 / 服务器常驻三种用法，零第三方依赖，只要有 Python 3.8+。
 
 **本项目由 AI 开发。**
 
@@ -23,6 +23,7 @@ Windows 桌面面板 + 纯命令行两种用法，零第三方依赖，只要有
 | 能力 | 说明 |
 | :-- | :-- |
 | 每日自动签到 | 到点自动签；启动失败 5 分钟后重试，签不上自动补签，结果落盘可查 |
+| 服务器常驻 | 无桌面 / 无显卡机器用 `trae_daemon.py`，定时与补签规则同面板，带单实例锁 |
 | 多账号 | 一台电脑管多个号，相邻账号固定错开 1 秒（`TRAE_GAP_SEC` 可调），避开 9074 排队限流 |
 | 免客户端加号 | 网页授权登录，本地自造设备身份，不用装/开/关 Trae |
 | 一键换号 | 把面板里的任意账号写进客户端并重启，失败自动回滚 |
@@ -73,6 +74,20 @@ python trae_get_token.py --accounts
 # 只导出设备密钥（换机续期用）
 python trae_get_token.py --export-keys
 ```
+
+### 方式三：服务器 / 无桌面环境
+
+签到是纯标准库 + HTTPS，不需要显卡、浏览器或图形界面。没有桌面的机器上跑常驻调度器即可，
+定时、补签规则和面板完全一致，读同一份 `trae_gui_config.json`：
+
+```bash
+python3 trae_daemon.py           # 常驻，到点自动签到 + 自动补签
+python3 trae_daemon.py --once    # 签一轮就退出（crontab / 青龙用）
+python3 trae_daemon.py --check   # 只看今天签没签，不发请求
+```
+
+systemd 单元与 crontab 写法见 [`deploy/部署说明.md`](deploy/部署说明.md)。
+网络受限的机房可调 `TRAE_HTTP_TIMEOUT`（默认 12 秒）和 `TRAE_FORCE_IPV4`（默认只走 IPv4）。
 
 ---
 
@@ -216,6 +231,7 @@ Trae-AutoCheckin/
 ├── trae_gui.py             # 桌面面板
 ├── 启动签到面板.vbs         # 双击启动（自动找 Python）
 ├── trae_checkin.py         # 签到主脚本（命令行 / 青龙 / Actions）
+├── trae_daemon.py          # 无界面常驻调度器（服务器 / 无桌面）
 ├── trae_weblogin.py        # 网页登录加号（免客户端）
 ├── trae_switch.py          # 换号（冷切换 + 回滚）
 ├── trae_km.py              # storage.json 的 Km 编解码
@@ -224,6 +240,7 @@ Trae-AutoCheckin/
 ├── trae_sms_login.py       # 独立网页 OAuth 工具
 ├── trae_credit_monitor.py  # 积分只读监控
 ├── 配置生成器/              # 可视化生成 TRAE_CONFIG
+├── deploy/                 # systemd / crontab 部署文件
 └── tests/                  # 离线回归测试
 ```
 

@@ -99,7 +99,7 @@ Trae AutoCheckin · Trae 每日自动签到（抗 9074 限流版）
 ────────────────────────────────────────────────────────────
 """
 
-import base64, glob, hashlib, json, os, platform, random, re, sys, time, urllib.request, urllib.error
+import base64, glob, hashlib, json, os, platform, random, re, socket, sys, time, urllib.request, urllib.error
 
 
 # ══════════════════ TRAE_CONFIG 统一适配层 ══════════════════
@@ -643,12 +643,40 @@ def log_head(title):
 # ══════════════════ HTTP（强制直连，不走系统代理） ══════════════════
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# 服务器上的两个高频坑：
+#   1) 机房常只给 IPv4，域名却先解析出 AAAA，连 IPv6 要一直等到超时；
+#   2) 默认 30s 超时 × 多套身份 × 多组客户端 = 一次签到卡十几分钟。
+# 因此默认只走 IPv4、单请求 12s 封顶，可用环境变量改回。
+try:
+    HTTP_TIMEOUT = max(3, int(os.getenv('TRAE_HTTP_TIMEOUT', '12') or 12))
+except ValueError:
+    HTTP_TIMEOUT = 12
 
-def _post(url, headers, body='{}', timeout=30):
+
+def _force_ipv4():
+    if os.getenv('TRAE_FORCE_IPV4', '1').strip() in ('0', 'off', 'false', 'False'):
+        return
+    if getattr(socket, '_trae_ipv4_only', False):
+        return
+    _orig = socket.getaddrinfo
+
+    def ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+        infos = _orig(host, port, family, type, proto, flags)
+        kept = [i for i in infos if i[0] == socket.AF_INET]
+        return kept or infos
+
+    socket.getaddrinfo = ipv4_only
+    socket._trae_ipv4_only = True
+
+
+_force_ipv4()
+
+
+def _post(url, headers, body='{}', timeout=None):
     req = urllib.request.Request(url, data=(body.encode('utf-8') if isinstance(body, str) else body),
                                  headers=headers, method='POST')
     try:
-        with _opener.open(req, timeout=timeout) as resp:
+        with _opener.open(req, timeout=timeout or HTTP_TIMEOUT) as resp:
             return resp.status, resp.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode('utf-8', 'replace')
@@ -662,8 +690,14 @@ def ug_headers(token, device_id):
                'User-Agent': UA, 'Content-Type': 'application/json'}
     if device_id:
         headers['x-device-id'] = device_id
-    headers['x-device-type'] = platform.system() or 'Windows'
-    headers['x-os-version'] = platform.version() or '10.0.19045'
+    # 服务器跑 Linux 时别把 Linux/内核版本报上去：token 是桌面客户端签的，
+    # 设备头和工作台对不上会被当异常终端。可用 TRAE_DEVICE_TYPE / TRAE_OS_VERSION 覆盖。
+    if platform.system() == 'Windows':
+        os_name, os_ver = 'Windows', platform.version() or '10.0.19045'
+    else:
+        os_name, os_ver = 'Windows', '10.0.19045'
+    headers['x-device-type'] = os.getenv('TRAE_DEVICE_TYPE', '').strip() or os_name
+    headers['x-os-version'] = os.getenv('TRAE_OS_VERSION', '').strip() or os_ver
     headers['x-app-version'] = IdeVersion
     brand = os.getenv('TRAE_DEVICE_BRAND', '').strip()
     if brand:
@@ -949,6 +983,9 @@ def refresh(refresh_token, keys=None):
                                'DeviceInfo': info, 'DeviceProof': proof, 'IDEVersion': IdeVersion})
             status, text = _post(EP_EXCHANGE_PROOF, {'Content-Type': 'application/json',
                                                      'x-cloudide-token': ''}, body)
+            if status < 0:
+                # 连不上（超时 / DNS / 无出网）换 ClientID 也没用，立刻收工别耗着
+                return None, None, '网络不可达：%s' % text[:120]
             if status < 400:
                 break
             last = (status, text)

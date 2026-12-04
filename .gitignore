@@ -47,7 +47,10 @@ logs/
 *.bak
 *.bak-*
 *.bak_*
+*.tmp
 .DS_Store
+.trae_daemon.lock
+.workbuddy/
 
 # ---- 防止 trae_get_token.py 副本入库（relay 自动查找同目录/上一级目录）----
 配置生成器/trae_get_token.py
