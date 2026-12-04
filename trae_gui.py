@@ -3,7 +3,7 @@
 
 给不想碰环境变量和命令行的用户使用：
   • 「账号列表」：一键读取本机 Trae / TRAE SOLO 登录态，也可手动增删改多个账号
-  • 「设置」：每天定时签到（默认 08:00）、失败自动补签、推送、设备密钥
+  • 「设置」：每天定时签到（默认 00:02）、失败自动补签、推送、设备密钥
   • 「运行日志」：实时显示签到过程，并落盘到 logs/ 便于排查
   • 支持浅色 / 深色主题切换
 
@@ -52,11 +52,17 @@ except Exception:                                    # noqa: BLE001
     SWITCH = None
 
 APP_TITLE = 'Trae 自动签到'
-APP_VERSION = 'v1.2.3'
+APP_VERSION = 'v1.2.7'
 UI_FONT = 'Microsoft YaHei UI'
 
 BJ_TZ = timezone(timedelta(hours=8))   # 与 trae_checkin.py 的北京时间保持一致
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+# 默认签到时间：晚上 12:02（即次日 00:02，跨天第一个时间片，排队最少）
+DEFAULT_SIGN_TIME = '00:02'
+DEFAULT_SIGN_HHMM = (0, 2)
+# 小于这个宽度切紧凑布局：手机远程桌面常见 800~1024 像素宽
+COMPACT_WIDTH = 980
 
 # 浅色 / 深色两套配色：所有控件通过角色取色，切换时统一重绘
 THEMES = {
@@ -94,7 +100,7 @@ CONFIG_DEFAULTS = {
     'device': {'keyPem': '', 'pubPem': '', 'machineId': '', 'deviceId': '',
                'name': '', 'model': '', 'brand': ''},
     'push': {'qywxToken': '', 'plusplusToken': ''},
-    'schedule': {'time': '08:00', 'retryEnabled': True, 'retryIntervalMin': 60,
+    'schedule': {'time': DEFAULT_SIGN_TIME, 'retryEnabled': True, 'retryIntervalMin': 60,
                  'retryMax': 6, 'retryDeadline': '23:30', 'catchUp': True},
     'ui': {'theme': 'light'},
     'lastAutoDate': '',
@@ -307,6 +313,255 @@ class TabBar:
                 activeforeground=t['accent'] if selected else t['muted'],
                 font=(UI_FONT, 10, 'bold') if selected else (UI_FONT, 10))
             item['ind'].configure(bg=t['accent'] if selected else t['bg'])
+
+
+# ══════════════════════════════════════════════════════════════
+# 竖向滚动容器（小屏 / 手机远程桌面用）
+# ══════════════════════════════════════════════════════════════
+class ScrollFrame(tk.Frame):
+    """内容比窗口高时可以滚，而不是被裁掉。
+
+    窄屏下页面被压扁时，设置页有十几行控件，靠这个容器才能全部够得着。
+    """
+
+    def __init__(self, master, bg_key='bg'):
+        super().__init__(master, bg=master.cget('bg'), bd=0, highlightthickness=0)
+        self._bg_key = bg_key
+        self.canvas = tk.Canvas(self, bg=master.cget('bg'), bd=0,
+                                highlightthickness=0, takefocus=0)
+        self.vsb = ttk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.inner = tk.Frame(self.canvas, bg=master.cget('bg'))
+        self._win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.vsb.pack(side='right', fill='y')
+        self.inner.bind('<Configure>', lambda e: self.canvas.configure(
+            scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>', self._on_canvas)
+        self.canvas.bind('<Enter>', self._bind_wheel)
+        self.canvas.bind('<Leave>', self._unbind_wheel)
+
+    def _on_canvas(self, event):
+        self.canvas.itemconfigure(self._win, width=event.width)
+
+    def _bind_wheel(self, _event=None):
+        self.canvas.bind_all('<MouseWheel>', self._on_wheel)
+
+    def _unbind_wheel(self, _event=None):
+        self.canvas.unbind_all('<MouseWheel>')
+
+    def _on_wheel(self, event):
+        if self.inner.winfo_reqheight() <= self.canvas.winfo_height():
+            return
+        self.canvas.yview_scroll(int(-event.delta / 120) or -1, 'units')
+
+    def set_background(self, color):
+        self.configure(bg=color)
+        self.canvas.configure(bg=color)
+        self.inner.configure(bg=color)
+
+
+# ══════════════════════════════════════════════════════════════
+# 系统托盘（纯 ctypes，不引入 pystray / Pillow）
+# ══════════════════════════════════════════════════════════════
+class TrayIcon:
+    """Windows 通知区图标：关闭窗口后程序留在后台，靠它回到前台。
+
+    右键菜单：显示面板 / 立即签到 / 退出。所有回调都推到 msgq，
+    由 Tk 主线程处理——Win32 消息线程绝不能直接碰控件。
+    """
+
+    WM_APP = 0x8000
+    WM_TRAY = WM_APP + 20
+    CMD_SHOW, CMD_RUN, CMD_EXIT = 1001, 1002, 1003
+
+    def __init__(self, msgq, tooltip):
+        self.ok = False
+        self.msgq = msgq
+        if os.name != 'nt':
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            self._ct = ctypes
+            self._wt = wintypes
+            kernel32 = ctypes.windll.kernel32
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            self._user32 = user32
+
+            LR = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                    wintypes.WPARAM, wintypes.LPARAM)
+
+            class WNDCLASSW(ctypes.Structure):
+                _fields_ = [('style', wintypes.UINT), ('lpfnWndProc', LR),
+                            ('cbClsExtra', ctypes.c_int), ('cbWndExtra', ctypes.c_int),
+                            ('hInstance', wintypes.HINSTANCE), ('hIcon', wintypes.HICON),
+                            ('hCursor', wintypes.HANDLE), ('hbrBackground', wintypes.HBRUSH),
+                            ('lpszMenuName', wintypes.LPCWSTR),
+                            ('lpszClassName', wintypes.LPCWSTR)]
+
+            class NOTIFYICONDATAW(ctypes.Structure):
+                _fields_ = [('cbSize', wintypes.DWORD), ('hWnd', wintypes.HWND),
+                            ('uID', wintypes.UINT), ('uFlags', wintypes.UINT),
+                            ('uCallbackMessage', wintypes.UINT), ('hIcon', wintypes.HICON),
+                            ('szTip', wintypes.WCHAR * 128), ('dwState', wintypes.DWORD),
+                            ('dwStateMask', wintypes.DWORD), ('szInfo', wintypes.WCHAR * 256),
+                            ('uVersion', wintypes.UINT), ('szInfoTitle', wintypes.WCHAR * 64),
+                            ('dwInfoFlags', wintypes.DWORD)]
+
+            self._NID = NOTIFYICONDATAW
+            self._class_name = 'TraeCheckinTrayWnd'
+
+            # 64 位下句柄必须按指针宽度传，否则 c_int 截断直接崩
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            user32.DefWindowProcW.restype = ctypes.c_ssize_t
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                              wintypes.WPARAM, wintypes.LPARAM]
+            user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+            user32.LoadIconW.restype = wintypes.HICON
+            user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+            user32.CreatePopupMenu.restype = wintypes.HMENU
+            user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT,
+                                           wintypes.WPARAM, wintypes.LPCWSTR]
+            user32.TrackPopupMenu.restype = ctypes.c_int
+            user32.TrackPopupMenu.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_int,
+                                              ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                              wintypes.LPVOID]
+            user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.DestroyMenu.argtypes = [wintypes.HMENU]
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                            wintypes.WPARAM, wintypes.LPARAM]
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                           wintypes.UINT, wintypes.UINT]
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD,
+                                                  ctypes.POINTER(NOTIFYICONDATAW)]
+
+            @LR
+            def wndproc(hwnd, msg, wparam, lparam):
+                try:
+                    if msg == self._taskbar_msg:                # 资源管理器重启
+                        self._add_icon()
+                        return 0
+                    if msg == self.WM_TRAY:
+                        if lparam in (0x0202, 0x0203):          # 单击 / 双击 → 显示
+                            self.msgq.put(('tray_show', None))
+                        elif lparam == 0x0205:                  # 右键 → 菜单
+                            self._popup(hwnd)
+                        return 0
+                    if msg == 0x0010:                           # WM_CLOSE
+                        user32.DestroyWindow(hwnd)
+                        return 0
+                except Exception:
+                    pass
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc = wndproc
+            self._shell32 = shell32
+            self._tooltip = tooltip[:120]
+            # 资源管理器重启后托盘图标会消失，收到这个广播消息要重新挂上去
+            user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            user32.RegisterWindowMessageW.restype = wintypes.UINT
+            self._taskbar_msg = user32.RegisterWindowMessageW('TaskbarCreated')
+            hinst = kernel32.GetModuleHandleW(None)
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = wndproc
+            wc.hInstance = hinst
+            wc.lpszClassName = self._class_name
+            user32.RegisterClassW(ctypes.byref(wc))
+
+            self.hwnd = user32.CreateWindowExW(
+                0x08000000 | 0x80,        # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW：不进 Alt+Tab
+                self._class_name, 'TraeTray', 0, 0, 0, 0, 0, None, None, hinst, None)
+            if not self.hwnd:
+                return
+            if not self._add_icon():
+                return
+            threading.Thread(target=self._loop, daemon=True).start()
+            self.ok = True
+        except Exception:
+            self.ok = False
+
+    def _add_icon(self):
+        ctypes = self._ct
+        from ctypes import wintypes
+        icon = self._user32.LoadIconW(None, ctypes.cast(ctypes.c_void_p(32512),
+                                                      wintypes.LPCWSTR))
+        nid = self._NID()
+        nid.cbSize = ctypes.sizeof(self._NID)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = 0x1 | 0x2 | 0x4          # MESSAGE | ICON | TIP
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = icon
+        nid.szTip = self._tooltip
+        self._nid = nid
+        return bool(self._shell32.Shell_NotifyIconW(0, ctypes.byref(nid)))
+
+    def _popup(self, hwnd):
+        ctypes = self._ct
+        wintypes = self._wt
+        user32 = self._user32
+        menu = user32.CreatePopupMenu()
+        for cmd, text in ((self.CMD_SHOW, '显示面板'), (self.CMD_RUN, '立即签到'),
+                          (self.CMD_EXIT, '退出')):
+            user32.AppendMenuW(menu, 0x0, cmd, text)
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(hwnd)
+        cmd = user32.TrackPopupMenu(menu, 0x0100 | 0x0002, pt.x, pt.y, 0, hwnd, None)
+        user32.DestroyMenu(menu)
+        if cmd == self.CMD_SHOW:
+            self.msgq.put(('tray_show', None))
+        elif cmd == self.CMD_RUN:
+            self.msgq.put(('tray_run', None))
+        elif cmd == self.CMD_EXIT:
+            self.msgq.put(('tray_exit', None))
+
+    def _loop(self):
+        ctypes = self._ct
+        from ctypes import wintypes
+        msg = wintypes.MSG()
+        while self._user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            self._user32.TranslateMessage(ctypes.byref(msg))
+            self._user32.DispatchMessageW(ctypes.byref(msg))
+
+    def destroy(self):
+        if not self.ok:
+            return
+        try:
+            self._ct.windll.shell32.Shell_NotifyIconW(2, self._ct.byref(self._nid))
+            self._ct.windll.user32.PostMessageW(self.hwnd, 0x0010, 0, 0)
+        except Exception:
+            pass
+        self.ok = False
+
+
+_INSTANCE_MUTEX = []
+
+
+def acquire_single_instance():
+    """同一时间只允许一个面板在跑：常驻后台后重复双击启动只会开出一堆进程。"""
+    if os.name != 'nt':
+        return True
+    try:
+        k32 = ctypes.windll.kernel32
+        handle = k32.CreateMutexW(None, True, 'Global\\TraeAutoCheckinPanel')
+        already = k32.GetLastError() == 183      # ERROR_ALREADY_EXISTS
+        _INSTANCE_MUTEX.append(handle)
+        return not already
+    except Exception:
+        return True
 
 # ══════════════════════════════════════════════════════════════
 # 账号编辑对话框
@@ -683,10 +938,17 @@ class App(tk.Tk):
         self._pending_run = None
         self._auto_fail_at = None
         self._credits_pending = False
+        self._compact = None
+        self._resize_job = None
+        self._wrap_labels = []
+        self._startup_catchup_done = False
+        self._startup_catchup_tries = 0
+        self.tray = None
+        self._hidden_once = False
 
         self.title('%s %s' % (APP_TITLE, APP_VERSION))
-        self.geometry('1100x780')
-        self.minsize(1000, 720)
+        # 按屏幕大小开窗：手机上远程操作服务器时，屏幕可能只有 1024×600
+        self._apply_initial_geometry()
         self.configure(bg=self.t['bg'])
         self.protocol('WM_DELETE_WINDOW', self._on_close)
         self.report_callback_exception = self._on_tk_error
@@ -701,6 +963,8 @@ class App(tk.Tk):
 
         self.bind('<Control-s>', lambda e: self.save_config())
         self.bind('<F5>', lambda e: self.start_run('手动'))
+        self.bind('<Configure>', self._on_root_configure)
+        self.after(60, lambda: self._apply_layout_mode(True))
 
         self.log_ui('面板已启动，配置文件：%s' % CONFIG_FILE, 'dim')
         self.refresh_status()
@@ -710,10 +974,135 @@ class App(tk.Tk):
         self.after(120, self._pump)
         self.after(1000, self._tick)
         if not selftest:
+            self._init_tray()
+            # 停机期间错过了签到：打开面板就补上，不必等到第二天
+            self.after(3500, self._startup_catchup)
             if not self.cfg.get('accounts'):
                 self.after(900, lambda: self.extract_accounts(auto=True))
             elif self._needs_device_sync():
                 self.after(1200, lambda: self.extract_accounts(auto=True))
+
+    def _apply_initial_geometry(self):
+        try:
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        except Exception:
+            sw, sh = 1280, 800
+        width = max(560, min(1100, sw - 60))
+        height = max(460, min(780, sh - 90))
+        x = max(0, (sw - width) // 2)
+        y = max(0, (sh - height) // 3)
+        self.geometry('%dx%d+%d+%d' % (width, height, x, y))
+        # 允许缩到 560×420：再小就该上滚动条了
+        self.minsize(560, 420)
+
+    # ---------- 自适应 ----------
+    def _on_root_configure(self, event):
+        if event.widget is not self:
+            return
+        if self._resize_job:
+            try:
+                self.after_cancel(self._resize_job)
+            except Exception:
+                pass
+        self._resize_job = self.after(140, self._apply_layout_mode)
+
+    def is_compact(self):
+        try:
+            return self.winfo_width() < COMPACT_WIDTH
+        except Exception:
+            return False
+
+    def _apply_layout_mode(self, force=False):
+        self._resize_job = None
+        compact = self.is_compact()
+        if compact == self._compact and not force:
+            return
+        self._compact = compact
+        try:
+            self._reflow_action_bar(compact)
+            self._fit_tree_columns(compact)
+            self._refresh_wraplength()
+            self._reflow_header(compact)
+        except Exception:
+            pass
+
+    def _reflow_header(self, compact):
+        sub = getattr(self, '_header_sub', None)
+        if sub is None:
+            return
+        if compact:
+            sub.pack_forget()          # 窄屏优先给标题和状态条让位
+        elif not sub.winfo_ismapped():
+            sub.pack(anchor='w', pady=(2, 0))
+
+    def _reflow_action_bar(self, compact):
+        right = getattr(self, '_bar_right', None)
+        if right is None:
+            return
+        if compact:
+            # 窄屏：右侧「保存配置 / 立即签到」另起一行，避免整排按钮被挤出窗口
+            right.grid_configure(row=1, column=0, columnspan=2, sticky='w',
+                                 padx=(12, 0), pady=(0, 8))
+        else:
+            right.grid_configure(row=0, column=1, columnspan=1, sticky='e',
+                                 padx=(0, 12), pady=(8, 8))
+
+    def _fit_tree_columns(self, compact):
+        if not hasattr(self, 'tree'):
+            return
+        if compact:
+            self.tree.configure(displaycolumns=('state', 'name', 'uid', 'bind', 'credits'))
+            widths = {'state': 88, 'name': 110, 'uid': 110, 'token': 110,
+                      'device': 110, 'bind': 96, 'credits': 82}
+        else:
+            self.tree.configure(displaycolumns=('state', 'name', 'uid', 'token',
+                                                'device', 'bind', 'credits'))
+            widths = {'state': 110, 'name': 170, 'uid': 140, 'token': 170,
+                      'device': 170, 'bind': 140, 'credits': 95}
+        for col, width in widths.items():
+            self.tree.column(col, width=width)
+
+    def _register_wrap(self, label):
+        self._wrap_labels.append(label)
+        return label
+
+    def _refresh_wraplength(self):
+        try:
+            width = max(240, self.winfo_width() - 90)
+        except Exception:
+            width = 600
+        for label in list(self._wrap_labels):
+            try:
+                label.configure(wraplength=width)
+            except tk.TclError:
+                pass
+
+    # ---------- 托盘 ----------
+    def _init_tray(self):
+        try:
+            self.tray = TrayIcon(self.msgq, '%s · 后台运行中' % APP_TITLE)
+            if self.tray.ok:
+                self.log_ui('关闭窗口后会留在后台（托盘图标可恢复 / 退出）', 'dim')
+            else:
+                self.tray = None
+        except Exception:
+            self.tray = None
+
+    def _show_window(self):
+        try:
+            self.deiconify()
+            self.state('normal')
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
+        self._hidden_once = False
+
+    def _hide_to_tray(self):
+        self.withdraw()
+        if not self._hidden_once:
+            self._hidden_once = True
+            self.log_ui('已最小化到托盘，签到仍按计划执行', 'dim')
 
     # ---------- 主题 ----------
     def _reg(self, widget, apply_fn):
@@ -920,6 +1309,11 @@ class App(tk.Tk):
                 pass
         if hasattr(self, 'var_theme_now'):
             self.var_theme_now.set('当前：%s' % ('浅色' if name == 'light' else '深色'))
+        if getattr(self, '_settings_scroll', None):
+            try:
+                self._settings_scroll.set_background(self.t['bg'])
+            except tk.TclError:
+                pass
         if save:
             self.cfg.setdefault('ui', {})['theme'] = name
             self.save_config(silent=True)
@@ -951,9 +1345,9 @@ class App(tk.Tk):
         dot.pack_propagate(False)
         self._label(title_row, APP_TITLE, fg='header_fg', bg='header_bg',
                     font=(UI_FONT, 16, 'bold')).pack(side='left')
-        self._label(left, '多账号 · 每日定时签到 · 失败自动补签',
-                    fg='header_sub', bg='header_bg', font=(UI_FONT, 9)).pack(
-            anchor='w', pady=(2, 0))
+        self._header_sub = self._label(left, '多账号 · 每日定时签到 · 失败自动补签',
+                                       fg='header_sub', bg='header_bg', font=(UI_FONT, 9))
+        self._header_sub.pack(anchor='w', pady=(2, 0))
 
         right = self._frame(header, 'header_bg')
         right.pack(side='right', padx=20)
@@ -968,30 +1362,34 @@ class App(tk.Tk):
 
     # ---------- 顶部操作栏 ----------
     def _build_action_bar(self):
-        bar = self._frame(self, 'card', height=56)
+        # 用 grid 排两行：宽屏时右侧按钮在第一行右边，窄屏时落到第二行
+        bar = self._frame(self, 'card')
         bar.pack(fill='x')
-        bar.pack_propagate(False)
+        self._bar = bar
+        bar.grid_columnconfigure(0, weight=1)
+
         left = self._frame(bar, 'card')
-        left.pack(side='left', padx=16, pady=10)
+        left.grid(row=0, column=0, sticky='w', padx=(12, 0), pady=(8, 8))
         self._button(left, '读取本机账号', lambda: self.extract_accounts(False),
                      kind='primary').pack(side='left')
-        self._button(left, '添加账号', self.add_account).pack(side='left', padx=(8, 0))
-        self._button(left, '编辑', self.edit_account).pack(side='left', padx=(8, 0))
-        self._button(left, '重命名', self.rename_account).pack(side='left', padx=(8, 0))
-        self._button(left, '启用/停用', self.toggle_account).pack(side='left', padx=(8, 0))
-        self._button(left, '刷新', self.refresh_list).pack(side='left', padx=(8, 0))
+        self._button(left, '添加账号', self.add_account).pack(side='left', padx=(6, 0))
+        self._button(left, '编辑', self.edit_account).pack(side='left', padx=(6, 0))
+        self._button(left, '重命名', self.rename_account).pack(side='left', padx=(6, 0))
+        self._button(left, '启用/停用', self.toggle_account).pack(side='left', padx=(6, 0))
+        self._button(left, '刷新', self.refresh_list).pack(side='left', padx=(6, 0))
         self._button(left, '删除', self.delete_account, kind='danger').pack(
-            side='left', padx=(8, 0))
+            side='left', padx=(6, 0))
 
         right = self._frame(bar, 'card')
-        right.pack(side='right', padx=16, pady=10)
+        right.grid(row=0, column=1, sticky='e', padx=(0, 12), pady=(8, 8))
+        self._bar_right = right
         self.var_show_tokens = tk.BooleanVar(value=False)
         self._check(right, '显示凭据', self.var_show_tokens,
-                    command=self.refresh_status).pack(side='left', padx=(0, 12))
+                    command=self.refresh_status).pack(side='left', padx=(0, 10))
         self._button(right, '保存配置', lambda: self.save_config()).pack(side='left')
         self.btn_run = self._button(right, '立即签到', lambda: self.start_run('手动'),
                                     kind='primary')
-        self.btn_run.pack(side='left', padx=(10, 0))
+        self.btn_run.pack(side='left', padx=(8, 0))
 
     # ---------- 主体 Tab ----------
     def _build_tabs(self):
@@ -1020,12 +1418,16 @@ class App(tk.Tk):
                     'credits': ('签到积分', 95)}
         for col in columns:
             self.tree.heading(col, text=headings[col][0])
-            self.tree.column(col, width=headings[col][1],
+            self.tree.column(col, width=headings[col][1], minwidth=60,
                              anchor='center' if col in ('state', 'credits') else 'w')
         vsb = ttk.Scrollbar(wrap, orient='vertical', command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side='left', fill='both', expand=True)
-        vsb.pack(side='right', fill='y')
+        hsb = ttk.Scrollbar(wrap, orient='horizontal', command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        vsb.grid(row=0, column=1, sticky='ns')
+        hsb.grid(row=1, column=0, sticky='ew')
+        wrap.grid_rowconfigure(0, weight=1)
+        wrap.grid_columnconfigure(0, weight=1)
         self.tree.bind('<Double-1>', lambda e: self.edit_account())
         self.tree.bind('<Button-3>', self._show_row_menu)
         self._build_row_menu()
@@ -1046,13 +1448,22 @@ class App(tk.Tk):
         self.var_live_account = tk.StringVar(value='')
         self._label(bottom, textvariable=self.var_live_account, fg='muted',
                     font=(UI_FONT, 8)).pack(side='right', padx=(0, 10))
-        self._label(bottom, '小提示：每个账号必须对应它自己的客户端设备号；'
-                            '缺设备号时点「读取本机账号」自动同步。双击一行可编辑。',
-                    fg='muted', font=(UI_FONT, 8), justify='left').pack(side='left')
+
+        hint_row = self._frame(page, 'bg')
+        hint_row.pack(fill='x', padx=16, pady=(0, 8))
+        hint = self._label(hint_row, '小提示：每个账号必须对应它自己的客户端设备号；'
+                                     '缺设备号时点「读取本机账号」自动同步。双击一行可编辑。',
+                           fg='muted', font=(UI_FONT, 8), justify='left')
+        hint.pack(side='left', fill='x', expand=True)
+        self._register_wrap(hint)
 
     # ---------- 设置页 ----------
     def _build_settings_page(self, page):
-        self.settings_tabs = TabBar(self, page)
+        # 设置页控件多，窄屏 / 小高度时必须能滚动，否则底部几项永远够不着
+        holder = ScrollFrame(page)
+        holder.pack(fill='both', expand=True)
+        self._settings_scroll = holder
+        self.settings_tabs = TabBar(self, holder.inner)
         p1 = self.settings_tabs.add('schedule', '定时与补签')
         p2 = self.settings_tabs.add('notify', '推送与设备')
         p3 = self.settings_tabs.add('backup', '配置与外观')
@@ -1080,10 +1491,10 @@ class App(tk.Tk):
         row = self._frame(body, 'card')
         row.pack(fill='x', pady=4)
         self._label(row, '每天', bg='card').pack(side='left')
-        self.var_time = tk.StringVar(value='08:00')
+        self.var_time = tk.StringVar(value=DEFAULT_SIGN_TIME)
         self._entry(row, self.var_time, width=8).pack(side='left', padx=6)
         self._label(row, '自动签到（北京时间）', bg='card').pack(side='left')
-        self._label(row, '建议保持 08:00', fg='muted', bg='card',
+        self._label(row, '建议 00:02（晚上 12:02，跨天首批）', fg='muted', bg='card',
                     font=(UI_FONT, 8)).pack(side='left', padx=10)
 
         row2 = self._frame(body, 'card')
@@ -1099,8 +1510,16 @@ class App(tk.Tk):
         row3 = self._frame(body, 'card')
         row3.pack(fill='x', pady=(6, 0))
         self.var_catchup = tk.BooleanVar(value=True)
-        self._check(row3, '打开面板时补签今天还没签的账号',
+        self._check(row3, '打开面板时自动补签今天还没签的账号（关窗重开也算）',
                     self.var_catchup).pack(side='left')
+
+        row4 = self._frame(body, 'card')
+        row4.pack(fill='x', pady=(6, 0))
+        hint = self._label(row4, '关闭窗口只是收进托盘，签到与补签照常跑；'
+                                 '真正退出请右键托盘图标选「退出」。',
+                           fg='muted', bg='card', font=(UI_FONT, 8), justify='left')
+        hint.pack(anchor='w')
+        self._register_wrap(hint)
 
         body = self._section(page, '失败自动补签')
         row = self._frame(body, 'card')
@@ -1198,12 +1617,11 @@ class App(tk.Tk):
         self._button(row, '导出配置…', self.export_config).pack(side='left')
         self._button(row, '导入配置…', self.import_config).pack(side='left', padx=8)
         self._button(row, '打开配置文件夹', self.open_config_dir).pack(side='left', padx=8)
-        self._label(body, '配置文件：%s' % CONFIG_FILE, fg='muted', bg='card',
-                    font=(UI_FONT, 8), wraplength=780,
-                    justify='left').pack(anchor='w', pady=(10, 0))
-        self._label(body, '签到状态文件：%s' % STATE_FILE, fg='muted', bg='card',
-                    font=(UI_FONT, 8), wraplength=780,
-                    justify='left').pack(anchor='w', pady=(4, 0))
+        for text in ('配置文件：%s' % CONFIG_FILE, '签到状态文件：%s' % STATE_FILE):
+            label = self._label(body, text, fg='muted', bg='card',
+                                font=(UI_FONT, 8), justify='left')
+            label.pack(anchor='w', pady=(10, 0))
+            self._register_wrap(label)
 
     # ---------- 日志页 ----------
     def _build_log_page(self, page):
@@ -1281,7 +1699,7 @@ class App(tk.Tk):
         time_text = str(self.var_time.get()).strip()
         if parse_hhmm(time_text) is None:
             if strict:
-                raise ValueError('签到时间格式应为 HH:MM，例如 08:00')
+                raise ValueError('签到时间格式应为 HH:MM，例如 00:02')
             time_text = CONFIG_DEFAULTS['schedule']['time']
         deadline_text = str(self.var_deadline.get()).strip()
         if parse_hhmm(deadline_text) is None:
@@ -1463,7 +1881,7 @@ class App(tk.Tk):
             self.var_chip_status.set('尚未配置账号')
         else:
             self.var_chip_status.set('今日 %d/%d 已签到' % (done, total))
-        hhmm = parse_hhmm(str(self.var_time.get()), (8, 0))
+        hhmm = parse_hhmm(str(self.var_time.get()), DEFAULT_SIGN_HHMM)
         now = bj_now()
         target = now.replace(hour=hhmm[0], minute=hhmm[1], second=0, microsecond=0)
         if target <= now:
@@ -2470,7 +2888,35 @@ class App(tk.Tk):
             self._auto_checks()
         except Exception:
             self.log_ui('调度异常：%s' % traceback.format_exc(limit=1), 'err')
-        self.after(15000, self._tick)
+        # 缩到托盘后没必要每 15 秒醒一次，后台把心跳拉到 30 秒，省 CPU
+        interval = 30000 if self._is_hidden() else 15000
+        self.after(interval, self._tick)
+
+    def _is_hidden(self):
+        try:
+            return self.state() == 'withdrawn'
+        except Exception:
+            return False
+
+    def _startup_catchup(self):
+        """打开面板时先看今天签没签：没签就立刻补，不必干等到定时点。"""
+        if self._startup_catchup_done or self.selftest:
+            return
+        if not bool(self.cfg.get('schedule', {}).get('catchUp', True)):
+            return
+        if self.running or self.extracting or self.web_running or self.switching:
+            self._startup_catchup_tries += 1
+            if self._startup_catchup_tries <= 15:
+                self.after(2000, self._startup_catchup)      # 等启动时的账号提取先收尾
+            return
+        self._startup_catchup_done = True
+        if not self.cfg.get('accounts'):
+            return
+        if self.all_done():
+            self.log_ui('今日账号均已签到，启动补签跳过', 'dim')
+            return
+        self.log_ui('检测到今日还有账号未签到，立即补签', 'head')
+        self.start_run('启动补签', interactive=False)
 
     def _auto_checks(self):
         now = bj_now()
@@ -2485,7 +2931,7 @@ class App(tk.Tk):
         except Exception:
             return
         sch = cfg['schedule']
-        hhmm = parse_hhmm(sch['time'], (8, 0))
+        hhmm = parse_hhmm(sch['time'], DEFAULT_SIGN_HHMM)
         sched_today = now.replace(hour=hhmm[0], minute=hhmm[1], second=0, microsecond=0)
 
         if (not self.running and str(self.cfg.get('lastAutoDate') or '') != today
@@ -2593,6 +3039,13 @@ class App(tk.Tk):
                     self._on_switch_done(payload)
                 elif kind == 'credits':
                     self._on_credits(payload)
+                elif kind == 'tray_show':
+                    self._show_window()
+                elif kind == 'tray_run':
+                    self._show_window()
+                    self.start_run('托盘')
+                elif kind == 'tray_exit':
+                    self.quit_app()
         except queue.Empty:
             pass
         self.after(120, self._pump)
@@ -2600,7 +3053,7 @@ class App(tk.Tk):
     # ---------- 配置回填 ----------
     def _apply_config_to_widgets(self):
         sch = self.cfg.get('schedule') or {}
-        self.var_time.set(str(sch.get('time') or '08:00'))
+        self.var_time.set(str(sch.get('time') or DEFAULT_SIGN_TIME))
         self.var_retry.set(bool(sch.get('retryEnabled', True)))
         self.var_retry_min.set(str(sch.get('retryIntervalMin') or 60))
         self.var_retry_max.set(str(sch.get('retryMax') or 6))
@@ -2628,22 +3081,40 @@ class App(tk.Tk):
         messagebox.showerror('程序异常', detail[-1200:], parent=self)
 
     def _on_close(self):
-        if self.running and not messagebox.askyesno(
-                '正在签到', '签到还在进行中，确定退出吗？', parent=self):
+        """关闭窗口 = 收进托盘，签到照常进行；真要退出走托盘菜单。"""
+        if self.tray is not None and self.tray.ok:
+            self.save_config(silent=True)
+            self._hide_to_tray()
             return
-        if self.switching and not messagebox.askyesno(
-                '正在切换账号', '客户端正在切换账号，此时退出可能留下半新半旧的登录态。\n'
-                                '确定退出吗？', parent=self):
-            return
-        if self.web_running:
-            if not messagebox.askyesno('正在授权', '浏览器授权还没结束，确定退出吗？',
-                                       parent=self):
+        self.quit_app(ask=True)
+
+    def quit_app(self, ask=False):
+        if ask:
+            if self.running and not messagebox.askyesno(
+                    '正在签到', '签到还在进行中，确定退出吗？', parent=self):
                 return
+            if self.switching and not messagebox.askyesno(
+                    '正在切换账号', '客户端正在切换账号，此时退出可能留下半新半旧的登录态。\n'
+                                    '确定退出吗？', parent=self):
+                return
+            if self.web_running and not messagebox.askyesno(
+                    '正在授权', '浏览器授权还没结束，确定退出吗？', parent=self):
+                return
+        if self.running and not ask:
+            # 从托盘退出时也要留个确认，避免手滑把正在跑的签到杀掉
+            self._show_window()
+            if not messagebox.askyesno('正在签到', '签到还在进行中，确定退出吗？', parent=self):
+                return
+        if self.web_running:
             self.web_stop.set()
         if self.web_dialog:
             self.web_dialog.close()
             self.web_dialog = None
         self.save_config(silent=True)
+        if self.tray is not None:
+            self.tray.destroy()
+            self.tray = None
+        # 销毁根窗口后 mainloop 自然结束，不用 sys.exit（Tk 回调里抛 SystemExit 会被吞掉）
         self.destroy()
 
 
@@ -2660,6 +3131,18 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
+    # 后台常驻后重复双击会开出一堆进程，这里只放行一个
+    if not selftest and not acquire_single_instance():
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo('已在运行',
+                                '面板已经在后台运行，点任务栏通知区的托盘图标即可打开。',
+                                parent=root)
+            root.destroy()
+        except Exception:
+            pass
+        return
     app = App(selftest=selftest)
     if selftest:
         app.update()

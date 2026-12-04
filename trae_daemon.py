@@ -125,7 +125,7 @@ def save_cfg(cfg):
 def schedule_of(cfg):
     sch = cfg.get('schedule') or {}
     return {
-        'time': str(sch.get('time') or '08:00'),
+        'time': str(sch.get('time') or '00:02'),
         'retryEnabled': bool(sch.get('retryEnabled', True)),
         'retryIntervalMin': int(sch.get('retryIntervalMin') or 60),
         'retryMax': int(sch.get('retryMax') or 6),
@@ -134,7 +134,7 @@ def schedule_of(cfg):
     }
 
 
-def parse_hhmm(text, default=(8, 0)):
+def parse_hhmm(text, default=(0, 2)):
     try:
         hh, mm = str(text).replace('：', ':').split(':')[:2]
         hh, mm = int(hh), int(mm)
