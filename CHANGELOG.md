@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.2.8（2026-12-04）
+
+- 新增：**本地 HTTP 接口**（`trae_api.py`，默认 `127.0.0.1:8791`）。面板把状态、账号、定时、日志和每轮签到事件暴露出去，供 AstrBot 之类的机器人远程调用，不再靠读文件。
+  - `GET /api/ping`、`/api/status`、`/api/accounts`、`/api/logs`、`/api/events?since=N`；`POST /api/checkin`、`POST /api/schedule`。
+  - 事件流按自增 id 落盘（`logs/api_events.jsonl`），带游标就能增量取，机器人重启不会重复推送。
+  - `api.token` 留空时只接受本机请求；跨机使用可改 `host` 并设 token。
+- 新增：**AstrBot 插件**（`astrbot/astrbot_plugin_trae_checkin`），走上面的端口通讯。
+  - 指令：`/trae st`（状态进度）、`/trae qd`（立即签到）、`/trae log`、`/trae acc`、`/trae time [HH:MM]`、`/trae sub|unsub|subs`（通报订阅）、`/trae auto on|off`、`/trae test`、`/trae add`、`/trae ping`、`/trae ver`。
+  - 每轮签到结束按结果推送：全部成功发「✅ 签到完成」，有失败发「⚠️ 未全部完成」并带失败账号与原因，进程起不来发「❌ 启动失败」。
+  - 加账号仍然只能在客户端「读取本机账号」，插件里只给步骤说明——refreshToken 与设备私钥必须和本机客户端一致。
+- 配置新增 `api` 段（`enabled` / `host` / `port` / `token`），旧配置读取时自动补默认值，不影响已有设置。
+- 说明：本轮未使用真实账号或凭据，仓库内不含任何 token、设备私钥与运行日志。
+
 ## v1.2.7（2026-12-04）
 
 - 默认签到时间改为 **00:02（晚上 12:02）**，跨天第一个时间片排队最少。旧配置里的时间不会被覆盖，需要的话在「定时与补签」里改成 00:02。

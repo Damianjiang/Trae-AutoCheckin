@@ -1,0 +1,64 @@
+{
+  "api_base": {
+    "description": "签到面板接口地址",
+    "type": "string",
+    "default": "http://127.0.0.1:8791",
+    "hint": "面板启动时会打印实际地址。AstrBot 和面板不在同一台机器时改成 http://面板IP:8791，并在面板配置里把接口 host 改成 0.0.0.0。"
+  },
+  "api_token": {
+    "description": "接口令牌",
+    "type": "string",
+    "default": "",
+    "hint": "留空表示只允许本机访问。跨机访问请在面板 trae_gui_config.json 的 api.token 里设一个值，这里填同一个。"
+  },
+  "poll_interval": {
+    "description": "事件轮询间隔（秒）",
+    "type": "int",
+    "default": 10,
+    "slider": {"min": 3, "max": 60, "step": 1},
+    "hint": "面板每完成一轮签到会写一条事件，这里按间隔增量拉取，用来推送通报。"
+  },
+  "notify_on_success": {
+    "description": "全部签到成功时通报",
+    "type": "bool",
+    "default": true
+  },
+  "notify_on_failure": {
+    "description": "有账号失败时通报",
+    "type": "bool",
+    "default": true,
+    "hint": "通报里带每个账号的状态与失败原因。"
+  },
+  "detail_accounts": {
+    "description": "通报里带账号明细",
+    "type": "bool",
+    "default": true,
+    "hint": "关掉只发汇总，账号多的时候消息更短。"
+  },
+  "notify_targets": {
+    "description": "通报会话列表",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "在群里或私聊发 /trae sub 会自动写入，不用手填。格式是 platform:message_type:session_id。"
+  },
+  "checkin_anyone": {
+    "description": "允许所有人用 /trae qd",
+    "type": "bool",
+    "default": true,
+    "hint": "关掉后只有管理员（或下面列表里的人）能触发签到。"
+  },
+  "admin_ids": {
+    "description": "额外管理员 ID",
+    "type": "list",
+    "items": {"type": "string"},
+    "default": [],
+    "hint": "填 QQ 号即可，除了平台管理员之外再放行这些人改定时时间、通报开关。"
+  },
+  "max_log_lines": {
+    "description": "/trae log 默认行数",
+    "type": "int",
+    "default": 30,
+    "slider": {"min": 5, "max": 200, "step": 5}
+  }
+}

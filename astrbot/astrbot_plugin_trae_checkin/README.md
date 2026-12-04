@@ -1,0 +1,29 @@
+# Trae 自动签到助手（AstrBot 插件）
+
+把 Trae 签到面板接到 QQ：查状态、远程签到、把每轮结果推到群或私聊。
+
+## 前置
+
+面板在跑（托盘常驻即可），接口默认 `127.0.0.1:8791`。跨机使用就在面板 `trae_gui_config.json` 里把 `api.host` 改 `0.0.0.0`、设一个 `api.token`，本插件填同样的地址和 token。
+
+## 指令
+
+| 指令 | 作用 |
+| --- | --- |
+| `/trae st` | 状态与今日进度 |
+| `/trae qd` | 立刻签到 |
+| `/trae log [n]` | 最近日志 |
+| `/trae acc` | 账号与余额 |
+| `/trae time [HH:MM]` | 查看 / 修改定时 |
+| `/trae sub` / `unsub` / `subs` | 通报订阅 |
+| `/trae auto on\|off` | 自动通报开关 |
+| `/trae test` / `ping` / `ver` | 测试 / 连通 / 版本 |
+| `/trae add` | 加账号说明 |
+
+## 加账号
+
+只能在装了 Trae 客户端的机器上用面板「读取本机账号」。refreshToken 和设备私钥必须与客户端一致，远程填的换设备就 20403，所以这里不做远程加号。
+
+## 数据
+
+`data/plugin_data/astrbot_plugin_trae_checkin/state.json` 只存事件游标，重装插件不会重复推老消息。

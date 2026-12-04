@@ -1,0 +1,7 @@
+name: astrbot_plugin_trae_checkin
+desc: Trae 自动签到面板的 QQ 助手：远程触发签到、查状态与日志、定时签到成功/失败通报（走面板本地端口）
+version: 1.0.1
+author: Damianjiang
+repo: https://github.com/Damianjiang/Trae-AutoCheckin
+display_name: Trae 自动签到助手
+astrbot_version: ">=4.16,<5"

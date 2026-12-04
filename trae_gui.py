@@ -15,6 +15,7 @@
 import base64
 import ctypes
 import json
+import copy
 import os
 import queue
 import re
@@ -50,9 +51,13 @@ try:
     import trae_switch as SWITCH
 except Exception:                                    # noqa: BLE001
     SWITCH = None
+try:
+    import trae_api as API
+except Exception:                                    # noqa: BLE001
+    API = None
 
 APP_TITLE = 'Trae 自动签到'
-APP_VERSION = 'v1.2.7'
+APP_VERSION = 'v1.2.8'
 UI_FONT = 'Microsoft YaHei UI'
 
 BJ_TZ = timezone(timedelta(hours=8))   # 与 trae_checkin.py 的北京时间保持一致
@@ -102,6 +107,7 @@ CONFIG_DEFAULTS = {
     'push': {'qywxToken': '', 'plusplusToken': ''},
     'schedule': {'time': DEFAULT_SIGN_TIME, 'retryEnabled': True, 'retryIntervalMin': 60,
                  'retryMax': 6, 'retryDeadline': '23:30', 'catchUp': True},
+    'api': {'enabled': True, 'host': '127.0.0.1', 'port': 8791, 'token': ''},
     'ui': {'theme': 'light'},
     'lastAutoDate': '',
 }
@@ -945,6 +951,13 @@ class App(tk.Tk):
         self._startup_catchup_tries = 0
         self.tray = None
         self._hidden_once = False
+        # 端口接口：托盘常驻时给 AstrBot 之类的机器人用
+        self.api_server = None
+        self.api_events = (API.EventLog(os.path.join(LOG_DIR, 'api_events.jsonl'))
+                           if API else None)
+        self._api_lock = threading.Lock()
+        self._api_snapshot = {}
+        self._last_run_summary = {}
 
         self.title('%s %s' % (APP_TITLE, APP_VERSION))
         # 按屏幕大小开窗：手机上远程操作服务器时，屏幕可能只有 1024×600
@@ -975,6 +988,7 @@ class App(tk.Tk):
         self.after(1000, self._tick)
         if not selftest:
             self._init_tray()
+            self._init_api()
             # 停机期间错过了签到：打开面板就补上，不必等到第二天
             self.after(3500, self._startup_catchup)
             if not self.cfg.get('accounts'):
@@ -1103,6 +1117,149 @@ class App(tk.Tk):
         if not self._hidden_once:
             self._hidden_once = True
             self.log_ui('已最小化到托盘，签到仍按计划执行', 'dim')
+
+    # ---------- 端口接口（AstrBot 等外部程序用） ----------
+    def _init_api(self):
+        if API is None or self.api_events is None:
+            self.log_ui('trae_api.py 缺失，端口接口不可用', 'warn')
+            return
+        conf = self.cfg.get('api') or {}
+        if not bool(conf.get('enabled', True)):
+            self.log_ui('端口接口已在配置里关闭', 'dim')
+            return
+        self._refresh_api_snapshot()
+        try:
+            server = API.TraeApiServer(self, conf.get('host') or API.DEFAULT_HOST,
+                                       conf.get('port') or API.DEFAULT_PORT,
+                                       conf.get('token') or '', self.api_events)
+            if server.start():
+                self.api_server = server
+                self.log_ui('接口已启动：http://%s:%d（AstrBot 插件连这个端口）'
+                            % (server.host, server.port), 'ok')
+            else:
+                self.log_ui('接口端口 %s 被占用，AstrBot 插件会连不上'
+                            % (conf.get('port') or API.DEFAULT_PORT), 'warn')
+        except Exception as e:                          # noqa: BLE001
+            self.log_ui('接口启动失败：%s' % e, 'err')
+
+    def _refresh_api_snapshot(self):
+        """把当前状态整理成快照，HTTP 线程只读这份，不碰 Tk。"""
+        state = read_state()
+        done_map = state.get('done') or {}
+        cooldowns = state.get('cooldown') or {}
+        accounts = []
+        for acc in self.cfg.get('accounts', []):
+            key = acct_key(acc)
+            rec = done_map.get(key) or {}
+            left = cooldown_left(cooldowns.get(key))
+            live = (acc.get('credits')
+                    if str(acc.get('creditsDate') or '') == today_str() else None)
+            if not acc.get('enabled', True):
+                flag, text = 'off', '已停用'
+            elif rec:
+                flag, text = 'done', '已签到'
+            elif left > 0:
+                flag, text = 'cooldown', '冷却中'
+            else:
+                flag, text = 'pending', '未签到'
+            credits = live if live is not None else rec.get('credits')
+            accounts.append({
+                'name': str(acc.get('name') or acc.get('uid') or '未命名'),
+                'uid': str(acc.get('uid') or ''),
+                'enabled': bool(acc.get('enabled', True)),
+                'state': flag,
+                'stateText': text,
+                'cooldownMin': int((left + 59) // 60) if left > 0 else 0,
+                'credits': credits if credits is not None else None,
+            })
+        done, total = self.count_done()
+        sch = self.cfg.get('schedule') or {}
+        hhmm = parse_hhmm(sch.get('time'), DEFAULT_SIGN_HHMM)
+        now = bj_now()
+        nxt = now.replace(hour=hhmm[0], minute=hhmm[1], second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        snapshot = {
+            'ok': True,
+            'version': APP_VERSION,
+            'time': now.isoformat(timespec='seconds'),
+            'today': today_str(),
+            'panel': {'running': bool(self.running), 'hidden': self._is_hidden(),
+                      'pid': os.getpid(),
+                      'tray': bool(self.tray is not None and self.tray.ok)},
+            'progress': {'done': done, 'total': total,
+                         'allDone': total > 0 and done >= total},
+            'accounts': accounts,
+            'schedule': {
+                'time': '%02d:%02d' % hhmm,
+                'retryEnabled': bool(sch.get('retryEnabled', True)),
+                'retryIntervalMin': int(sch.get('retryIntervalMin') or 60),
+                'retryMax': int(sch.get('retryMax') or 6),
+                'retryDeadline': str(sch.get('retryDeadline') or '23:30'),
+                'catchUp': bool(sch.get('catchUp', True)),
+                'nextRun': nxt.isoformat(timespec='seconds'),
+            },
+            'lastRun': self._last_run_summary or None,
+            'api': {'version': getattr(API, 'API_VERSION', '')},
+        }
+        with self._api_lock:
+            self._api_snapshot = snapshot
+
+    # ---------- 接口回调（HTTP 线程调用，只能读快照 / 投递队列） ----------
+    def status(self):
+        with self._api_lock:
+            return copy.deepcopy(self._api_snapshot)
+
+    def accounts(self):
+        return self.status().get('accounts') or []
+
+    def schedule(self):
+        return self.status().get('schedule') or {}
+
+    def trigger(self, reason='外部触发'):
+        if self.running:
+            return {'ok': False, 'error': '正在签到中，请稍后再试'}
+        if self.extracting or self.web_running or self.switching:
+            return {'ok': False, 'error': '面板正在读账号 / 授权 / 切换，稍后再试'}
+        if not [a for a in self.cfg.get('accounts', []) if a.get('enabled', True)]:
+            return {'ok': False, 'error': '面板里没有启用的账号，先在客户端读取本机账号'}
+        self.msgq.put(('api_cmd', {'action': 'checkin', 'reason': reason}))
+        return {'ok': True, 'accepted': True, 'message': '已排入签到队列'}
+
+    def set_schedule(self, text):
+        hhmm = parse_hhmm(text)
+        if hhmm is None:
+            return {'ok': False, 'error': '时间格式应为 HH:MM，例如 00:02'}
+        pretty = '%02d:%02d' % hhmm
+        self.msgq.put(('api_cmd', {'action': 'schedule', 'time': pretty}))
+        return {'ok': True, 'time': pretty, 'message': '已更新定时时间'}
+
+    def logs(self, limit=50):
+        path = os.path.join(LOG_DIR, today_str() + '.log')
+        try:
+            with open(path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 256 * 1024))       # 只看尾部，日志再大也不卡
+                text = f.read().decode('utf-8', 'replace')
+        except Exception:
+            return []
+        return text.splitlines()[-int(limit):]
+
+    def _on_api_cmd(self, payload):
+        action = str(payload.get('action') or '')
+        if action == 'checkin':
+            reason = 'AstrBot：%s' % (payload.get('reason') or '远程触发')
+            started = self.start_run(reason, interactive=False)
+            self.log_ui('外部接口请求签到，%s' % ('已受理' if started else '未能受理'),
+                        'head' if started else 'warn')
+        elif action == 'schedule':
+            text = str(payload.get('time') or '')
+            if parse_hhmm(text):
+                self.var_time.set(text)
+                self.save_config(silent=True)
+                self._refresh_api_snapshot()
+                self.log_ui('外部接口把定时签到改为 %s' % text, 'ok')
 
     # ---------- 主题 ----------
     def _reg(self, widget, apply_fn):
@@ -1732,6 +1889,7 @@ class App(tk.Tk):
                 'catchUp': bool(self.var_catchup.get()),
             },
             'ui': {'theme': self.theme_name},
+            'api': dict(self.cfg.get('api') or CONFIG_DEFAULTS['api']),
             'lastAutoDate': str(self.cfg.get('lastAutoDate') or ''),
         }
 
@@ -2569,10 +2727,11 @@ class App(tk.Tk):
             'device': dict(CONFIG_DEFAULTS['device']),
             'push': dict(CONFIG_DEFAULTS['push']),
             'schedule': dict(CONFIG_DEFAULTS['schedule']),
+            'api': dict(CONFIG_DEFAULTS['api']),
             'ui': dict(CONFIG_DEFAULTS['ui']),
             'lastAutoDate': '',
         }
-        for section in ('device', 'push', 'schedule', 'ui'):
+        for section in ('device', 'push', 'schedule', 'api', 'ui'):
             if isinstance(data.get(section), dict):
                 merged[section].update(data[section])
         self.cfg = merged
@@ -2658,6 +2817,8 @@ class App(tk.Tk):
 
         self.running = True
         self._run_interactive = interactive
+        if self.api_events is not None:
+            self.api_events.add('run_start', {'reason': reason, 'accounts': len(accounts)})
         self.btn_run.configure(state='disabled', text='签到中…')
         self.var_chip_status.set('正在签到…')
         self.var_footer.set('正在签到，请稍候（多账号会逐个间隔请求）…')
@@ -2797,15 +2958,22 @@ class App(tk.Tk):
         if result.get('error'):
             self.log_ui('启动签到进程失败：%s' % result['error'], 'err')
             self.var_footer.set('签到进程启动失败')
+            if self.api_events is not None:
+                self.api_events.add('run_error', {
+                    'reason': result.get('reason') or '',
+                    'error': str(result['error'])[:300]})
             if self._run_interactive:
                 messagebox.showerror('签到失败', result['error'], parent=self)
             return
         lines = result.get('lines') or []
         parsed = {}
+        details = {}
         for line in lines:
             m = RESULT_RE.match(line)
             if m:
-                parsed[m.group(2).strip()] = m.group(1)
+                name = m.group(2).strip()
+                parsed[name] = m.group(1)
+                details[name] = (m.group(3) or '').strip()
         bad = [name for name, status in parsed.items() if status in BAD_STATUS]
         done, total = self.count_done()
         self.refresh_status()
@@ -2832,8 +3000,38 @@ class App(tk.Tk):
                         '点「读取本机账号」同步设备号再签到。', 'warn')
         self._plan_retry()
         self._update_chips()
+        self._publish_run_result(result, parsed, details, summary, done, total, bad)
         if self._run_interactive:
             messagebox.showinfo('签到完成', summary + '\n\n详细过程见「运行日志」。', parent=self)
+
+    def _publish_run_result(self, result, parsed, details, summary, done, total, bad):
+        """把本轮结果写进接口事件流，AstrBot 那边按 cursor 增量取。"""
+        all_done = total > 0 and done >= total
+        self._last_run_summary = {
+            'at': bj_now().isoformat(timespec='seconds'),
+            'reason': result.get('reason') or '',
+            'code': result.get('code'),
+            'summary': summary,
+            'done': done,
+            'total': total,
+            'allDone': all_done,
+        }
+        self._refresh_api_snapshot()
+        if self.api_events is None:
+            return
+        self.api_events.add('run_done', {
+            'reason': result.get('reason') or '',
+            'code': result.get('code'),
+            'summary': summary,
+            'done': done,
+            'total': total,
+            'allDone': all_done,
+            'bad': bad,
+            'accounts': [{'name': name, 'status': status,
+                          'ok': status not in BAD_STATUS,
+                          'detail': (details.get(name) or '')[:240]}
+                         for name, status in parsed.items()],
+        })
 
     # ---------- 自动调度 ----------
     def _plan_retry(self):
@@ -2886,6 +3084,7 @@ class App(tk.Tk):
     def _tick(self):
         try:
             self._auto_checks()
+            self._refresh_api_snapshot()
         except Exception:
             self.log_ui('调度异常：%s' % traceback.format_exc(limit=1), 'err')
         # 缩到托盘后没必要每 15 秒醒一次，后台把心跳拉到 30 秒，省 CPU
@@ -3046,6 +3245,8 @@ class App(tk.Tk):
                     self.start_run('托盘')
                 elif kind == 'tray_exit':
                     self.quit_app()
+                elif kind == 'api_cmd':
+                    self._on_api_cmd(payload)
         except queue.Empty:
             pass
         self.after(120, self._pump)
@@ -3111,6 +3312,9 @@ class App(tk.Tk):
             self.web_dialog.close()
             self.web_dialog = None
         self.save_config(silent=True)
+        if self.api_server is not None:
+            self.api_server.stop()
+            self.api_server = None
         if self.tray is not None:
             self.tray.destroy()
             self.tray = None
