@@ -16,10 +16,12 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.message.message_event_result import MessageChain
 
 PLUGIN_NAME = "astrbot_plugin_trae_checkin"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 BJ_TZ = timezone(timedelta(hours=8))
 
 HELP_TEXT = """🌿 Trae 自动签到助手
+
+只对已开通通报的群聊 / 私聊开放。当前会话没开通时，除 /trae sub 与 /trae help 外的指令都会被拒绝。
 
 /trae st · 面板状态与今日进度
 /trae qd · 立刻签到一轮
@@ -37,7 +39,7 @@ HELP_TEXT = """🌿 Trae 自动签到助手
 /trae reload · 重载本插件
 /trae ver · 版本信息
 
-群通报需要群主或管理员开，私聊随意。"""
+群里开通或取消通报需要群主或管理员，私聊发送即可。"""
 
 SUB_ALIASES = {
     "help": "help", "帮助": "help", "?": "help",
@@ -65,6 +67,9 @@ class ApiError(Exception):
 @register(PLUGIN_NAME, "Damianjiang", "Trae 自动签到助手（端口通讯）",
           PLUGIN_VERSION, "https://github.com/Damianjiang/Trae-AutoCheckin")
 class TraeCheckinPlugin(Star):
+    # 未开通通报的会话只放行开通与帮助，其余指令一律拒绝
+    OPEN_ACTIONS = ("sub", "help")
+
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
         self.config: AstrBotConfig = config or {}
@@ -299,6 +304,9 @@ class TraeCheckinPlugin(Star):
         if not action:
             yield event.plain_result("没有这个子指令：%s\n\n%s" % (sub, HELP_TEXT))
             return
+        if not self._session_allowed(event, action):
+            yield event.plain_result(self._deny_hint())
+            return
         handler = getattr(self, "_cmd_" + action)
         text = await handler(event, args)
         if text:
@@ -384,27 +392,29 @@ class TraeCheckinPlugin(Star):
         return "✅ 定时签到已改为 %s，已写回面板配置" % result.get("time")
 
     async def _cmd_sub(self, event, args):
-        ok, why = await self._can_manage(event, "开通群通报")
+        if self._matching_targets(event):
+            return "这个会话已经在通报列表里了，所有指令现在都能用。"
+        ok, why = await self._can_manage(event, "开通通报")
         if not ok:
             return why
         umo = str(event.unified_msg_origin)
         targets = self.targets
-        if umo in targets:
-            return "这个会话已经在通报列表里了。"
         targets.append(umo)
         self.config["notify_targets"] = targets
         self._save_config()
-        return "✅ 已订阅，签到结果会发到这里。\n会话标识：%s" % umo
+        return "✅ 已订阅，签到结果会发到这里，所有指令已对当前会话开放。\n会话标识：%s" % umo
 
     async def _cmd_unsub(self, event, args):
-        umo = str(event.unified_msg_origin)
-        targets = self.targets
-        if umo not in targets:
+        matched = self._matching_targets(event)
+        if not matched:
             return "这个会话本来就没订阅。"
-        targets.remove(umo)
+        ok, why = await self._can_manage(event, "取消通报")
+        if not ok:
+            return why
+        targets = [item for item in self.targets if item not in matched]
         self.config["notify_targets"] = targets
         self._save_config()
-        return "✅ 已取消订阅。"
+        return "✅ 已取消订阅，当前会话的指令也已停用。"
 
     async def _cmd_subs(self, event, args):
         targets = self.targets
@@ -494,6 +504,47 @@ class TraeCheckinPlugin(Star):
                 % (PLUGIN_VERSION, panel, self.api_base, len(self.targets)))
 
     # ---------- 权限 ----------
+    def _session_allowed(self, event: AstrMessageEvent, action: str) -> bool:
+        """未开通通报的会话只能用 sub / help，其余指令统一拒绝。"""
+        if action in self.OPEN_ACTIONS:
+            return True
+        if not bool(self._cfg("only_subscribed", True)):
+            return True
+        return self._is_subscribed(event)
+
+    @staticmethod
+    def _deny_hint() -> str:
+        return ("⛔ 当前会话还没开通通报。\n"
+                "插件只对已开通通报的群聊 / 私聊开放，先发 /trae sub 开通："
+                "群里需要群主或管理员，私聊直接发即可。")
+
+    def _is_subscribed(self, event: AstrMessageEvent) -> bool:
+        return bool(self._matching_targets(event))
+
+    def _matching_targets(self, event: AstrMessageEvent) -> list[str]:
+        """找出当前会话对应的通报目标。
+
+        开启隔离对话后群会话会被改写成「成员ID_群号」，同群不同人的 UMO 并不相同，
+        因此群聊再按 event.get_group_id() 兜底匹配，避免只有开通人本人能用。
+        """
+        targets = self.targets
+        umo = str(event.unified_msg_origin or "")
+        if umo and umo in targets:
+            return [umo]
+        group_id = str(event.get_group_id() or "")
+        if not group_id:
+            return []
+        matched = []
+        for target in targets:
+            _, message_type, session_id = _split_umo(target)
+            if message_type != "GroupMessage":
+                continue
+            if (session_id == group_id
+                    or session_id.endswith("_" + group_id)
+                    or session_id.endswith("%" + group_id)):
+                matched.append(target)
+        return matched
+
     def _allow_admin(self, event: AstrMessageEvent) -> bool:
         admins = [str(x).strip() for x in (self._cfg("admin_ids", []) or [])
                   if str(x).strip()]
@@ -539,8 +590,16 @@ class TraeCheckinPlugin(Star):
                     return True, ""
             except Exception as exc:                    # noqa: BLE001
                 logger.debug("Trae 查询群成员身份失败：%s", exc)
-        return False, ("⛔ 群里%s需要群主或管理员权限，普通成员开会被当成骚扰。\n"
-                       "私聊我直接开就行。" % action)
+        return False, ("⛔ 群里%s需要群主或管理员权限。\n"
+                       "私聊我直接发就行。" % action)
+
+
+def _split_umo(target: str):
+    """拆 platform:message_type:session_id，格式不对时返回空串。"""
+    parts = str(target or "").split(":", 2)
+    if len(parts) != 3:
+        return "", "", ""
+    return parts[0], parts[1], parts[2]
 
 
 def _as_id(value):

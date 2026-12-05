@@ -35,7 +35,15 @@ Copy-Item -Recurse .\astrbot\astrbot_plugin_trae_checkin "$env:USERPROFILE\.astr
 
 `st` 也认 `status`、`状态`、`stut`；`qd` 也认 `checkin`、`签到`。
 
-群里开通报（`sub`）需要群主或群管理员，普通成员会被拒；私聊直接开。`/trae test` 同理，避免在别人的群里刷屏。
+群里开通报（`sub`）或发测试消息要求是群主 / 群管理员，普通成员会被拒，避免在别人群里刷屏；私聊直接开。
+
+## 会话校验
+
+插件只对**已开通通报**的群聊 / 私聊开放。没在 `notify_targets` 里的会话只能发 `/trae sub` 和 `/trae help`，其余指令（签到、状态、日志、账号、定时、通报开关、重载）一律拒绝并提示先开通，避免任意群或陌生人直接调用面板。
+
+开启隔离对话后群会话会被改写成「成员ID_群号」，同群不同人的 `unified_msg_origin` 不一样，所以群聊会再按 `event.get_group_id()` 兜底匹配，同群任何成员都能用，取消订阅后整群失效。
+
+不想要这道限制，可以在插件配置里把 `only_subscribed` 关掉。
 
 通报三种情况：✅ 全部完成、⚠️ 有账号失败（附账号与原因）、❌ 签到进程起不来。`notify_on_success` / `notify_on_failure` 可单独关。
 

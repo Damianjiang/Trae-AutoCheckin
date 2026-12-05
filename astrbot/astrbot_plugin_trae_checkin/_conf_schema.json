@@ -42,6 +42,12 @@
     "default": [],
     "hint": "在群里或私聊发 /trae sub 会自动写入，不用手填。格式是 platform:message_type:session_id。"
   },
+  "only_subscribed": {
+    "description": "只允许已开通通报的会话使用指令",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，没在通报列表里的群聊或私聊只能用 /trae sub 和 /trae help，其余指令一律拒绝；关掉会退回旧版行为，任何会话都能调用面板。"
+  },
   "checkin_anyone": {
     "description": "允许所有人用 /trae qd",
     "type": "bool",
