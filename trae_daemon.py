@@ -204,12 +204,22 @@ def build_payload(cfg):
                 import io
                 with contextlib.redirect_stdout(io.StringIO()):
                     owned = checkin.account_real_device_ids(acc)
-                if owned:
+                # 只补空值，不覆盖账号自己的号：同一台机器上的多个账号会共用
+                # 客户端设备号，签到奖励按设备每天只发一次，共用就互相顶掉。
+                if owned and not str(item.get('checkinDeviceId') or '').strip():
                     item['checkinDeviceId'] = owned[0]
             except Exception:
                 pass
         if item.get('refreshToken') or item.get('accessToken'):
             accounts.append(item)
+    if accounts and checkin is not None:
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                checkin.assign_distinct_checkin_devices(accounts)
+        except Exception:
+            pass
     payload = {}
     if accounts:
         payload['accounts'] = accounts

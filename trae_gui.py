@@ -1934,17 +1934,16 @@ class App(tk.Tk):
                 value = str(acc.get(key) or '').strip()
                 if value:
                     item[key] = value
-            # 签到设备号现算一遍：必须是客户端真实注册号，配置里留着旧值会让签到被判 9074。
-            if checkin is not None:
-                try:
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        owned = checkin.account_real_device_ids(acc)
-                    if owned:
-                        item['checkinDeviceId'] = owned[0]
-                except Exception:                            # noqa: BLE001
-                    pass
+            # 签到设备号必须互不相同：奖励按设备每天只发一次，共用号会被判 9095
+            # 白签。统一交给 assign_distinct_checkin_devices 分配（见下方）。
             if item.get('refreshToken') or item.get('accessToken'):
                 accounts.append(item)
+        if accounts and checkin is not None:
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    checkin.assign_distinct_checkin_devices(accounts)
+            except Exception:                            # noqa: BLE001
+                pass
         if accounts:
             payload['accounts'] = accounts
         device = {k: v for k, v in self.collect_config(False)['device'].items() if v}
@@ -2166,8 +2165,13 @@ class App(tk.Tk):
                     if checkin is not None:
                         try:
                             owned = checkin.account_real_device_ids(item)
-                            if owned:
-                                item['checkinDeviceId'] = owned[0]
+                            used = {str(o.get('checkinDeviceId') or '').strip()
+                                    for o in self.cfg.get('accounts', [])
+                                    if o is not item and o.get('enabled', True)}
+                            # 别的账号已占用的号不能给这个号，否则当天必被判 9095
+                            pick = next((d for d in owned if d not in used), '')
+                            if pick:
+                                item['checkinDeviceId'] = pick
                             checkin.clear_cooldown(acct_key(item))
                         except Exception:                   # noqa: BLE001
                             pass
@@ -2189,6 +2193,7 @@ class App(tk.Tk):
             import trae_checkin as checkin
         except Exception:                                   # noqa: BLE001
             checkin = None
+        used = set()
         for acc in self.cfg.get('accounts', []):
             # 签到设备号：必须是客户端真实注册号。网页登录自造的号能续期但会被判 9074，
             # 所以这里把「本机登录着该号的客户端注册号」单独记进 checkinDeviceId。
@@ -2196,14 +2201,28 @@ class App(tk.Tk):
                 try:
                     with contextlib.redirect_stdout(io.StringIO()):
                         owned = checkin.account_real_device_ids(acc)
-                    if owned and owned[0] != str(acc.get('checkinDeviceId') or ''):
-                        acc['checkinDeviceId'] = owned[0]
+                    cur = str(acc.get('checkinDeviceId') or '').strip()
+                    # 本机客户端只有一个设备号，多个账号会被绑成同一个；而签到奖励
+                    # 按设备每天只发一次，共用的第二个号只会收到 9095 白签。已被占用
+                    # 的号不再套给这个账号；没有本机注册号的账号（网页登录加的）改用
+                    # 专属签到号，绝不复用本机ID。
+                    pick = cur if (cur and cur not in used) else next(
+                        (d for d in owned if d not in used), '')
+                    if not pick:
+                        did, src = checkin.checkin_device_id(
+                            acc, acc.get('deviceId', ''), want_source=True, quiet=True)
+                        if src == '专属签到号':
+                            pick = did
+                    if pick and pick != cur:
+                        acc['checkinDeviceId'] = pick
                         changed += 1
                         # 新设备号跟旧冷却无关，解冻让本轮补签直接用它
                         try:
                             checkin.clear_cooldown(acct_key(acc))
                         except Exception:                # noqa: BLE001
                             pass
+                    if pick:
+                        used.add(pick)
                 except Exception:                        # noqa: BLE001
                     pass
             if SWITCH is None:

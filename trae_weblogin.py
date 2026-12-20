@@ -263,7 +263,12 @@ def web_login(name='', device_key='', timeout=300, open_browser=True, log=None,
     on_url 会在生成授权链接后回调一次，方便界面提供「重新打开浏览器」。
     返回 {'ok','account','error','device_key','waited'}
     """
-    device_key = str(device_key or '').strip() or (name or 'default')
+    device_key = str(device_key or '').strip()
+    if not device_key:
+        # 每次网页登录都新造一套独立设备身份：不能再按备注名复用，更不能落回共享的
+        # 'default' —— 多个账号共用同一套设备身份会被当成同一台设备，每天只能签一个
+        # 账号，后签的必被判 9095/9074。
+        device_key = 'auto-' + secrets.token_hex(6)
     dev = load_device(device_key)
     port = pick_port()
     trace_id = secrets.token_hex(16)

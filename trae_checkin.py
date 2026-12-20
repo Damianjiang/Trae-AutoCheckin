@@ -1263,17 +1263,59 @@ def rotate_device_id(acc):
     return None
 
 
+def local_foreign_device(acc, did):
+    """did 是否本机客户端登记、却属于别的账号的设备号（本机ID）。
+
+    本机 storage 里的 icube-dc 号是「本机身份」：当前登着的账号之外，别的账号拿它
+    签到等于共用本机设备号 —— 一台设备一天只能签一个账号，先签的把份额领走，
+    后签的只会被判 9095/9074。同一账号的客户端注册号已经由 account_real_device_ids()
+    处理，不会走到这里。本机没见过的号（别的机器上的真号）返回 False，仍可兜底。
+    """
+    did = str(did or '').strip()
+    if not is_valid_device_id(did):
+        return False
+    uid = str(acc.get('uid') or '').strip()
+    for item in local_device_identities():
+        if str(item.get('deviceId') or '') != did:
+            continue
+        if uid and str(item.get('uid') or '') != uid:
+            return True
+    return False
+
+
+def generated_checkin_device_id(acc):
+    """按账号固定生成一个独立签到设备号（aha-...），与续期身份彻底分开。
+
+    没有本机客户端注册号的账号（网页登录加的号）不能再退回「账号自带」设备号：
+    那通常是网页登录的共享身份或本机ID，多个账号共用等于同一台设备，一天只能签
+    一个账号。这里用账号键做种子生成固定号并存进 .trae_device_ids.json 的
+    'checkin:<uid>' 键，同一账号跨天不变、多个账号互不相同。
+    """
+    key = 'checkin:' + _acct_key(acc)
+    ids = load_device_ids()
+    did = str(ids.get(key) or '').strip()
+    if is_valid_device_id(did):
+        return did
+    did = stable_aha_device_id(key)
+    while did in ids.values():
+        did = stable_aha_device_id(key + ':' + os.urandom(8).hex())
+    ids[key] = did
+    save_device_ids(ids)
+    return did
+
+
 def checkin_device_id(acc, manual='', want_source=False, quiet=False):
-    """签到请求里 x-device-id 的取值 —— **必须是客户端真实注册过的号**。
+    """签到请求里 x-device-id 的取值 —— **每个账号一个专属设备号，不共用**。
 
     与续期身份刻意分开：网页登录自造的号能续期（token 正是它签发的），
-    但签到接口只认客户端注册号，自造号一律被判 9074（已实测对照）。
-    取值顺序：
+    签到号按可信度取值：
       1) 配置里的 checkinDeviceId（且确实是本机给这个账号注册的号）；
       2) 本机登录着这个 uid 的客户端当前设备号（**自动纠正，无需人工配置**）；
       3) 上次确认过的签到号（.trae_checkin_devices.json，客户端登录态变了也不丢）；
       4) realDeviceId / deviceId（别的机器上的真号也能过，作为兜底）；
-      5) 持久化 / 生成号 —— 注定 9074，只用于让流程跑完并输出可读日志。
+         但如果是本机登记、却属于别的账号的号（本机ID / 网页登录共享身份），
+         绝不拿来签这个账号 —— 同一设备一天只能签一个账号；
+      5) 以上都没有时，按账号生成一个独立的 aha- 签到号（绝不复用本机ID）。
 
     want_source=True 时返回 (设备号, 来源标签)，供 --check-devices 自检用。
     """
@@ -1285,7 +1327,8 @@ def checkin_device_id(acc, manual='', want_source=False, quiet=False):
         return (value, source) if want_source else value
 
     if is_valid_device_id(explicit) and (not owned or explicit in owned):
-        return done(explicit, '配置')
+        gen = str(load_device_ids().get('checkin:' + key) or '').strip()
+        return done(explicit, '专属签到号' if explicit == gen else '配置')
     if owned:
         if is_valid_device_id(explicit) and explicit not in owned and not quiet:
             print('⚠️  [设备号] %s 配的签到号 %s 不是本机给它的注册号，自动改用 %s'
@@ -1299,18 +1342,45 @@ def checkin_device_id(acc, manual='', want_source=False, quiet=False):
     if is_valid_device_id(remembered):
         return done(remembered, '上次可用')
     real = str(acc.get('_realDid') or '').strip()
-    if is_valid_device_id(real):
+    if is_valid_device_id(real) and not local_foreign_device(acc, real):
         return done(real, '账号自带')
-    if is_valid_device_id(manual):
+    if is_valid_device_id(manual) and not local_foreign_device(acc, manual):
         return done(str(manual).strip(), '账号自带')
-    seed = key
-    ids = load_device_ids()
-    if seed in ids:
-        return done(ids[seed], '自造号（大概率 9074）')
-    new_id = stable_aha_device_id(seed)
-    ids[seed] = new_id
-    save_device_ids(ids)
-    return done(new_id, '自造号（大概率 9074）')
+    return done(generated_checkin_device_id(acc), '专属签到号')
+
+
+def assign_distinct_checkin_devices(accounts):
+    """给同一轮的多个账号分配互不相同的签到设备号。
+
+    签到奖励按「设备 + 天」发放：多个账号共用客户端同一个设备号时，先签的把当天
+    份额领走，后签的只会收到 9095「今日已签到」，实际一分不到账（状态接口里
+    checked_in 仍是 false）。这里保留各账号自己的号，撞车或没有专属真实号时，
+    分配按账号固定生成的独立签到号（绝不复用本机ID/别的账号的号）。
+    """
+    used = set()
+    for acc in accounts:
+        name = acc.get('_name') or acc.get('name') or acc.get('uid') or '?'
+        cur = str(acc.get('checkinDeviceId') or '').strip()
+        owned = account_real_device_ids(acc)
+        picked = ''
+        for did in [cur] + owned:
+            if not is_valid_device_id(did) or did in used:
+                continue
+            if did == cur and owned and did not in owned:
+                continue
+            picked = did
+            break
+        if not picked:
+            picked = generated_checkin_device_id(acc)
+            if picked in used:
+                # 同一账号在列表里重复出现：不占新号，沿用已分配的即可
+                acc['checkinDeviceId'] = picked
+                continue
+            print('🆔 [设备号] %s 没有专属真实设备号，分配独立签到号 %s' % (name, picked))
+        elif cur and picked != cur:
+            print('🔀 [设备号] %s 的 %s 本轮已被别的账号占用，改用 %s' % (name, cur, picked))
+        acc['checkinDeviceId'] = picked
+        used.add(picked)
 
 
 def ug_device_id(acc):
@@ -1898,14 +1968,19 @@ def device_report():
         except Exception as exc:                            # noqa: BLE001
             detail = '查询异常：%s' % exc
         ready = src in ('配置', '客户端注册', '上次可用', '账号自带')
-        if not ready:
+        if src == '专属签到号':
+            verdict = 'ℹ️ 使用独立签到号（不在本机客户端注册号里；若仍 9074 请在本机客户端登录该账号）'
+        elif ready:
+            verdict = '✅ 可以签到'
+        else:
             bad += 1
+            verdict = '⚠️ 本机没有这个号的客户端注册号，签到会 9074'
         print('─' * 58)
         print('账号：%s（UID %s）' % (name, uid or '-'))
         print('  续期身份：%s（token 由它签发，不能换）' % (renew or '未配置'))
         print('  签到设备号：%s（来源：%s）' % (did, src))
         print('  状态：%s' % detail)
-        print('  结论：%s' % ('✅ 可以签到' if ready else '⚠️ 本机没有这个号的客户端注册号，签到会 9074'))
+        print('  结论：%s' % verdict)
     print('─' * 58)
     if bad:
         print('⚠️ %d 个账号没有真实设备号：在该账号登录一次 Trae 客户端后重跑本命令' % bad)
@@ -1918,6 +1993,7 @@ def main():
         device_report()
         return
     accounts = load_accounts()
+    assign_distinct_checkin_devices(accounts)
     cache = load_cache()
     log_title(len(accounts))
 
