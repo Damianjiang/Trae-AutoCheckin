@@ -3,13 +3,15 @@
     "description": "签到面板接口地址",
     "type": "string",
     "default": "http://127.0.0.1:8791",
-    "hint": "面板启动时会打印实际地址。AstrBot 和面板不在同一台机器时改成 http://面板IP:8791，并在面板配置里把接口 host 改成 0.0.0.0。"
+    "obvious_hint": true,
+    "hint": "面板启动时会打印实际地址。AstrBot 和面板不在同一台机器时改成 http://面板IP:8791，并在面板配置的 api 段把 host 改成 0.0.0.0。"
   },
   "api_token": {
     "description": "接口令牌",
     "type": "string",
     "default": "",
-    "hint": "留空表示只允许本机访问。跨机访问请在面板 trae_gui_config.json 的 api.token 里设一个值，这里填同一个。"
+    "secret": true,
+    "hint": "留空表示只允许本机访问。跨机访问请在面板 config/trae_gui_config.json 的 api.token 里设一个值，这里填同一个。"
   },
   "poll_interval": {
     "description": "事件轮询间隔（秒）",
@@ -19,7 +21,7 @@
     "hint": "面板每完成一轮签到会写一条事件，这里按间隔增量拉取，用来推送通报。"
   },
   "notify_on_success": {
-    "description": "全部签到成功时通报",
+    "description": "全部已签到时通报（按上游实时状态显示真实积分）",
     "type": "bool",
     "default": true
   },
@@ -40,16 +42,16 @@
     "type": "list",
     "items": {"type": "string"},
     "default": [],
-    "hint": "在群里或私聊发 /trae sub 会自动写入，不用手填。格式是 platform:message_type:session_id。"
+    "hint": "在群里或私聊发 /trae sub 或 /wb sub 会自动写入，不用手填。格式是 platform:message_type:session_id。"
   },
   "only_subscribed": {
     "description": "只允许已开通通报的会话使用指令",
     "type": "bool",
     "default": true,
-    "hint": "开启后，没在通报列表里的群聊或私聊只能用 /trae sub 和 /trae help，其余指令一律拒绝；关掉会退回旧版行为，任何会话都能调用面板。"
+    "hint": "开启后，没在通报列表里的群聊或私聊只能用 /trae sub、/trae help、/wb sub、/wb help，其余指令一律拒绝；关掉会退回旧版行为，任何会话都能调用面板。"
   },
   "checkin_anyone": {
-    "description": "允许所有人用 /trae qd",
+    "description": "允许所有人用 /trae qd 或 /wb qd",
     "type": "bool",
     "default": true,
     "hint": "关掉后只有管理员（或下面列表里的人）能触发签到。"
@@ -59,10 +61,10 @@
     "type": "list",
     "items": {"type": "string"},
     "default": [],
-    "hint": "填 QQ 号即可，除了平台管理员之外再放行这些人改定时时间、通报开关。"
+    "hint": "填 QQ 号即可，除了平台管理员之外再放行这些人改定时时间、通报开关、重载插件。"
   },
   "max_log_lines": {
-    "description": "/trae log 默认行数",
+    "description": "/trae log 与 /wb log 的默认行数",
     "type": "int",
     "default": 30,
     "slider": {"min": 5, "max": 200, "step": 5}

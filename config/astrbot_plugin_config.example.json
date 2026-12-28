@@ -1,0 +1,13 @@
+{
+  "api_base": "http://127.0.0.1:8791",
+  "api_token": "",
+  "poll_interval": 10,
+  "notify_on_success": true,
+  "notify_on_failure": true,
+  "detail_accounts": true,
+  "notify_targets": [],
+  "only_subscribed": true,
+  "checkin_anyone": true,
+  "admin_ids": [],
+  "max_log_lines": 30
+}

@@ -13,7 +13,11 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PROFILE_ROOT = os.path.join(HERE, '.trae_profiles')
+try:
+    import paths as _paths
+    PROFILE_ROOT = _paths.trae_profiles_dir()
+except Exception:
+    PROFILE_ROOT = os.path.join(HERE, '.trae_profiles')
 INSTANCE_FILE = os.path.join(PROFILE_ROOT, 'instances.json')
 
 LOGIN_KEY = 'iCubeAuthInfo://icube.cloudide'

@@ -1,4 +1,12 @@
-"""Trae 自动签到面板的 AstrBot 插件：远程签到、查状态日志、结果通报。"""
+"""Trae / WorkBuddy 自动签到助手（AstrBot 插件）。
+
+通过签到面板的本地 HTTP 接口（trae_api.py，默认 127.0.0.1:8791）远程查询状态、
+触发签到、读取日志与账号，并把每轮签到结果通报到已订阅的会话。
+
+插件按 AstrBot v4 规范编写：继承 ``Star`` 自动注册，``@filter.command_group``
+声明 ``/trae`` 与 ``/wb``（别名 ``/workbuddy``）两个指令组，子指令用别名与类型
+注解声明参数，配置由 ``_conf_schema.json`` 生成。
+"""
 
 from __future__ import annotations
 
@@ -9,77 +17,110 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.star import Context, Star, StarTools, register
-from astrbot.core.message.message_event_result import MessageChain
+from astrbot.api.star import Context, Star, StarTools
+
+try:  # AstrBot v4 公共导出；老版本回退到内部模块
+    from astrbot.api.event import MessageChain
+except ImportError:  # pragma: no cover
+    from astrbot.core.message.message_event_result import MessageChain
 
 PLUGIN_NAME = "astrbot_plugin_trae_checkin"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.5.1"
 BJ_TZ = timezone(timedelta(hours=8))
+VENDOR_NAMES = {"trae": "Trae", "workbuddy": "WorkBuddy"}
 
-HELP_TEXT = """🌿 Trae 自动签到助手
 
-只对已开通通报的群聊 / 私聊开放。当前会话没开通时，除 /trae sub 与 /trae help 外的指令都会被拒绝。
+def _help_text(vendor: str = "trae") -> str:
+    cmd = "wb" if vendor == "workbuddy" else "trae"
+    other = "trae" if vendor == "workbuddy" else "wb"
+    title = "🧭 WorkBuddy 自动签到助手" if vendor == "workbuddy" else "🌿 Trae 自动签到助手"
+    return "\n".join([
+        title,
+        "",
+        "只对已开通通报的群聊 / 私聊开放：未开通时只能发 %s sub 与 %s help，其余指令会被拒绝。" % (cmd, cmd),
+        "Trae 用 /trae …，WorkBuddy 用 /wb …（/workbuddy 同义）；另一平台用 /%s …。" % other,
+        "",
+        "/%s st · 面板状态与今日进度" % cmd,
+        "/%s qd · 立刻签到一轮" % cmd,
+        "/%s acc · 账号与余额" % cmd,
+        "/%s log [条数] · 最近运行日志" % cmd,
+        "/%s time [HH:MM] · 查看 / 修改定时" % cmd,
+        "/%s sub · 当前会话接收通报" % cmd,
+        "/%s unsub · 取消当前会话通报" % cmd,
+        "/%s subs · 通报会话列表" % cmd,
+        "/%s auto on|off · 开关自动通报" % cmd,
+        "/%s test · 发一条测试通报" % cmd,
+        "/%s add · 怎么加账号" % cmd,
+        "/%s ping · 测接口连通" % cmd,
+        "/%s reload · 重载本插件" % cmd,
+        "/%s ver · 版本信息" % cmd,
+        "",
+        "签到结果按上游实时状态区分「签到成功 / 今日已签到」，只报真实积分余额与变动，不虚报新增积分；WorkBuddy 账号标注国内版 / 国际版。",
+        "群里开通或取消通报需要群主或管理员，私聊发送即可。",
+    ])
 
-/trae st · 面板状态与今日进度
-/trae qd · 立刻签到一轮
-/trae log [条数] · 最近运行日志
-/trae acc · 账号与余额
-/trae time · 查看定时时间
-/trae time 00:02 · 改定时时间
-/trae sub · 当前会话接收通报
-/trae unsub · 取消当前会话通报
-/trae subs · 通报会话列表
-/trae auto on|off · 开关自动通报
-/trae test · 发一条测试消息
-/trae add · 怎么加账号
-/trae ping · 测接口连通
-/trae reload · 重载本插件
-/trae ver · 版本信息
 
-群里开通或取消通报需要群主或管理员，私聊发送即可。"""
+def _split_umo(target: str) -> tuple[str, str, str]:
+    """拆 platform:message_type:session_id，格式不对时返回空串。"""
+    parts = str(target or "").split(":", 2)
+    if len(parts) != 3:
+        return "", "", ""
+    return parts[0], parts[1], parts[2]
 
-SUB_ALIASES = {
-    "help": "help", "帮助": "help", "?": "help",
-    "st": "status", "status": "status", "状态": "status", "stut": "status",
-    "qd": "checkin", "checkin": "checkin", "签到": "checkin",
-    "log": "log", "logs": "log", "日志": "log",
-    "acc": "accounts", "accounts": "accounts", "账号": "accounts",
-    "time": "time", "时间": "time",
-    "sub": "sub", "订阅": "sub",
-    "unsub": "unsub", "取消订阅": "unsub",
-    "subs": "subs", "订阅列表": "subs",
-    "auto": "auto", "自动通报": "auto",
-    "test": "test", "测试": "test",
-    "ping": "ping", "连通": "ping",
-    "add": "add", "添加账号": "add", "加号": "add",
-    "reload": "reload", "重载": "reload",
-    "ver": "version", "version": "version", "版本": "version",
-}
+
+def _as_id(value: Any) -> Any:
+    text = str(value or "").strip()
+    return int(text) if text.isdigit() else text
+
+
+def _fmt_ts(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "-"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return text
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=BJ_TZ)
+    return moment.astimezone(BJ_TZ).strftime("%m-%d %H:%M")
+
+
+def _fmt_credit(value: Any) -> str:
+    try:
+        return "{:,.2f}".format(float(value))
+    except (TypeError, ValueError):
+        return str(value)
 
 
 class ApiError(Exception):
     """面板接口不可用或返回异常。"""
 
 
-@register(PLUGIN_NAME, "Damianjiang", "Trae 自动签到助手（端口通讯）",
-          PLUGIN_VERSION, "https://github.com/Damianjiang/Trae-AutoCheckin")
 class TraeCheckinPlugin(Star):
+    """Trae / WorkBuddy 自动签到助手
+
+    远程触发 Trae 与 WorkBuddy 签到、查询面板状态与账号余额、读取运行日志，
+    并在每轮签到结束后把结果通报到订阅的群聊或私聊。
+    """
+
     # 未开通通报的会话只放行开通与帮助，其余指令一律拒绝
     OPEN_ACTIONS = ("sub", "help")
 
-    def __init__(self, context: Context, config: AstrBotConfig = None):
+    def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
-        self.config: AstrBotConfig = config or {}
+        self.config: AstrBotConfig = config if config is not None else {}
         self._task: asyncio.Task | None = None
         self._cursor = 0
         self._data_file = self._resolve_data_file()
         self._load_state()
 
-    # ---------- 配置 ----------
-    def _cfg(self, key, default=None):
+    # ---------- 配置与数据 ----------
+    def _cfg(self, key: str, default: Any = None) -> Any:
         value = self.config.get(key, default)
         return default if value is None else value
 
@@ -96,37 +137,41 @@ class TraeCheckinPlugin(Star):
         raw = self._cfg("notify_targets", []) or []
         return [str(item).strip() for item in raw if str(item).strip()]
 
-    def _save_config(self):
+    def _save_config(self) -> None:
         try:
             self.config.save_config()
-        except Exception as exc:                        # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.warning("Trae 插件保存配置失败：%s", exc)
 
     def _resolve_data_file(self) -> str:
         try:
-            data_dir = StarTools.get_data_dir(PLUGIN_NAME)
-        except Exception:                               # noqa: BLE001
-            data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-        os.makedirs(data_dir, exist_ok=True)
+            data_dir = StarTools.get_data_dir()
+        except Exception:  # noqa: BLE001
+            try:
+                data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+            except Exception:  # noqa: BLE001
+                data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+        os.makedirs(str(data_dir), exist_ok=True)
         return os.path.join(str(data_dir), "state.json")
 
-    def _load_state(self):
+    def _load_state(self) -> None:
         try:
-            with open(self._data_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            with open(self._data_file, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
             self._cursor = int(data.get("cursor") or 0)
-        except Exception:                               # noqa: BLE001
+        except Exception:  # noqa: BLE001
             self._cursor = 0
 
-    def _save_state(self):
+    def _save_state(self) -> None:
         try:
-            with open(self._data_file, "w", encoding="utf-8") as f:
-                json.dump({"cursor": self._cursor}, f, ensure_ascii=False)
-        except Exception:                               # noqa: BLE001
+            with open(self._data_file, "w", encoding="utf-8") as fh:
+                json.dump({"cursor": self._cursor}, fh, ensure_ascii=False)
+        except Exception:  # noqa: BLE001
             pass
 
     # ---------- 面板接口 ----------
-    def _request(self, path, method="GET", payload=None, timeout=6):
+    def _request(self, path: str, method: str = "GET", payload: dict | None = None,
+                 timeout: int = 6) -> dict:
         url = self.api_base + path
         data = None
         if payload is not None:
@@ -144,40 +189,40 @@ class TraeCheckinPlugin(Star):
             raise ApiError("面板返回 HTTP %s" % exc.code) from exc
         except urllib.error.URLError as exc:
             raise ApiError("连不上面板 %s（%s）" % (self.api_base, exc.reason)) from exc
-        except Exception as exc:                        # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             raise ApiError(str(exc)) from exc
 
-    async def _api(self, path, method="GET", payload=None):
+    async def _api(self, path: str, method: str = "GET", payload: dict | None = None) -> dict:
         return await asyncio.to_thread(self._request, path, method, payload)
 
     # ---------- 生命周期 ----------
-    async def initialize(self):
+    async def initialize(self) -> None:
         self._task = asyncio.create_task(self._poll_loop())
-        logger.info("Trae 签到助手已加载，面板 %s，通报会话 %d 个",
+        logger.info("Trae / WorkBuddy 签到助手已加载，面板 %s，通报会话 %d 个",
                     self.api_base, len(self.targets))
 
-    async def terminate(self):
+    async def terminate(self) -> None:
         if self._task and not self._task.done():
             self._task.cancel()
-        logger.info("Trae 签到助手已停止")
+        logger.info("Trae / WorkBuddy 签到助手已停止")
 
-    # ---------- 事件轮询 ----------
-    async def _poll_loop(self):
+    # ---------- 事件轮询与通报 ----------
+    async def _poll_loop(self) -> None:
         await asyncio.sleep(5)
         while True:
             try:
                 await self._poll_once()
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:                    # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("Trae 事件轮询失败：%s", exc)
             interval = int(self._cfg("poll_interval", 10) or 10)
             await asyncio.sleep(max(3, min(60, interval)))
 
-    async def _poll_once(self):
+    async def _poll_once(self) -> None:
         result = await self._api("/api/events?since=%d&limit=50" % self._cursor)
         remote = int(result.get("cursor") or 0)
-        if remote < self._cursor:               # 面板事件文件被清过，游标从头来
+        if remote < self._cursor:  # 面板事件文件被清过，游标从头来
             logger.info("面板事件游标回退（%s -> 0），重新同步", self._cursor)
             self._cursor = 0
             self._save_state()
@@ -189,15 +234,17 @@ class TraeCheckinPlugin(Star):
             self._cursor = max(self._cursor, int(event.get("id") or 0))
             try:
                 await self._handle_event(event)
-            except Exception as exc:                    # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("Trae 事件处理失败：%s", exc)
         self._save_state()
 
-    async def _handle_event(self, event):
+    async def _handle_event(self, event: dict) -> None:
         kind = str(event.get("kind") or "")
         if kind not in ("run_done", "run_error") or not self.targets:
             return
         data = event.get("data") or {}
+        vendor = str(data.get("vendor") or "trae")
+        label = str(data.get("label") or VENDOR_NAMES.get(vendor, vendor))
         if kind == "run_done":
             all_done = bool(data.get("allDone"))
             if all_done and not bool(self._cfg("notify_on_success", True)):
@@ -208,17 +255,17 @@ class TraeCheckinPlugin(Star):
         else:
             if not bool(self._cfg("notify_on_failure", True)):
                 return
-            text = "❌ Trae 签到进程启动失败\n原因：%s\n%s\n%s" % (
-                data.get("reason") or "未知", data.get("error") or "",
+            text = "❌ %s 签到进程启动失败\n原因：%s\n%s\n%s" % (
+                label, data.get("reason") or "未知", data.get("error") or "",
                 _fmt_ts(event.get("ts")))
         await self._broadcast(text)
 
-    async def _broadcast(self, text):
+    async def _broadcast(self, text: str) -> None:
         dead = []
         for target in self.targets:
             try:
                 ok = await self.context.send_message(target, MessageChain().message(text))
-            except Exception as exc:                    # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("Trae 通报发送异常 %s：%s", target, exc)
                 ok = False
             if not ok:
@@ -230,33 +277,80 @@ class TraeCheckinPlugin(Star):
             logger.warning("Trae 通报会话失效，已移除：%s", ", ".join(dead))
 
     # ---------- 文案 ----------
-    def _format_run(self, data, ts):
+    def _credit_suffix(self, item: dict) -> str:
+        """只展示上游真实余额与本次真实变动，不把每日额度当本轮新增。"""
+        before = item.get("creditsBefore")
+        after = item.get("creditsAfter")
+        delta = item.get("creditsDelta")
+        gained = item.get("gained")
+        fresh = item.get("status") == "签到成功"
+        parts = []
+        if fresh and before is not None and after is not None:
+            text = "积分 %s → %s" % (_fmt_credit(before), _fmt_credit(after))
+            if delta is not None:
+                try:
+                    text += "（%+.2f）" % float(delta)
+                except (TypeError, ValueError):
+                    pass
+            parts.append(text)
+        elif after is not None:
+            parts.append("积分 %s" % _fmt_credit(after))
+        elif item.get("credits") not in (None, "", "-"):
+            parts.append("积分 %s" % _fmt_credit(item.get("credits")))
+        if fresh and delta is None and gained not in (None, "", 0):
+            parts.append("本次发放 +%s" % _fmt_credit(gained))
+        return (" · " + " · ".join(parts)) if parts else ""
+
+    def _format_run(self, data: dict, ts: Any) -> str:
         accounts = data.get("accounts") or []
         done = data.get("done")
         total = data.get("total")
         all_done = bool(data.get("allDone"))
-        head = "✅ Trae 签到完成" if all_done else "⚠️ Trae 签到未全部完成"
+        vendor = str(data.get("vendor") or "trae")
+        label = str(data.get("label") or VENDOR_NAMES.get(vendor, vendor))
+        statuses = [str(item.get("status") or "") for item in accounts]
+        fresh = statuses.count("签到成功")
+        already = statuses.count("已签到")
+        if all_done and fresh == 0 and already > 0:
+            head = "✅ %s 今日已签到（本次无新增领取）" % label
+        elif all_done:
+            head = "✅ %s 签到完成" % label
+        else:
+            head = "⚠️ %s 签到未全部完成" % label
         lines = [
             head,
             "时间：%s" % _fmt_ts(ts),
             "触发：%s" % (data.get("reason") or "未知"),
-            "进度：%s/%s%s" % (done, total, "（全部签到）" if all_done else ""),
+            "进度：%s/%s%s" % (done, total, "（全部已签到）" if all_done else ""),
         ]
         if data.get("summary"):
             lines.append("摘要：%s" % data["summary"])
         if accounts and bool(self._cfg("detail_accounts", True)):
             lines.append("明细：")
             for item in accounts[:20]:
-                mark = "✅" if item.get("ok") else "❌"
+                status = str(item.get("status") or "")
+                ok = bool(item.get("ok"))
+                if status == "签到成功":
+                    mark = "✅"
+                elif status == "已签到":
+                    mark = "☑️"
+                elif status == "未开放":
+                    mark = "🚫"
+                else:
+                    mark = "✅" if ok else "❌"
                 detail = str(item.get("detail") or "").strip()
-                line = "%s %s · %s" % (mark, item.get("name") or "账号",
-                                       item.get("status") or "")
-                if detail and not item.get("ok"):
+                name = item.get("name") or "账号"
+                if item.get("regionLabel"):
+                    name = "%s（%s）" % (name, item.get("regionLabel"))
+                suffix = self._credit_suffix(item)
+                show_status = "今日已签到（本次未重复领取）" if status == "已签到" else status
+                line = "%s %s · %s%s" % (mark, name, show_status, suffix)
+                if detail and (not ok or not suffix):
                     line += "（%s）" % detail[:80]
                 lines.append(line)
         return "\n".join(lines)
 
-    def _format_status(self, status):
+    def _format_status(self, status: dict, vendor: str = "trae") -> str:
         panel = status.get("panel") or {}
         progress = status.get("progress") or {}
         sch = status.get("schedule") or {}
@@ -264,8 +358,9 @@ class TraeCheckinPlugin(Star):
         total = progress.get("total")
         all_done = bool(progress.get("allDone"))
         state = "签到中" if panel.get("running") else "在线"
+        label = VENDOR_NAMES.get(vendor, vendor)
         lines = [
-            "🟢 Trae 面板 %s %s" % (state, status.get("version") or ""),
+            "🟢 %s 面板 %s %s" % (label, state, status.get("version") or ""),
             "今日 %s · 进度 %s/%s%s" % (status.get("today") or "-", done, total,
                                       "（全部签到）" if all_done else ""),
             "定时 %s · 下次 %s" % (sch.get("time") or "-",
@@ -278,11 +373,13 @@ class TraeCheckinPlugin(Star):
         accounts = status.get("accounts") or []
         if accounts:
             lines.append("账号：")
-            for acc in accounts[:20]:
+            for acc in accounts[:30]:
                 icon = {"done": "✅", "pending": "⏳",
                         "cooldown": "🕒", "off": "⏸"}.get(acc.get("state"), "•")
-                line = "%s %s · %s" % (icon, acc.get("name") or "账号",
-                                       acc.get("stateText") or "")
+                name = acc.get("name") or "账号"
+                if acc.get("regionLabel"):
+                    name = "%s（%s）" % (name, acc.get("regionLabel"))
+                line = "%s %s · %s" % (icon, name, acc.get("stateText") or "")
                 if acc.get("credits") not in (None, ""):
                     line += " · 余额 %s" % acc.get("credits")
                 if acc.get("cooldownMin"):
@@ -294,55 +391,72 @@ class TraeCheckinPlugin(Star):
                                             last.get("summary") or ""))
         return "\n".join(lines)
 
-    # ---------- 指令 ----------
-    @filter.command("trae")
-    async def trae(self, event: AstrMessageEvent):
-        parts = str(event.message_str or "").strip().split()
-        sub = parts[1].lower() if len(parts) > 1 else "help"
-        args = parts[2:]
-        action = SUB_ALIASES.get(sub, "")
-        if not action:
-            yield event.plain_result("没有这个子指令：%s\n\n%s" % (sub, HELP_TEXT))
-            return
-        if not self._session_allowed(event, action):
-            yield event.plain_result(self._deny_hint())
-            return
-        handler = getattr(self, "_cmd_" + action)
-        text = await handler(event, args)
-        if text:
-            yield event.plain_result(text)
+    # ---------- 指令实现（返回文本） ----------
+    def _guard(self, event: AstrMessageEvent, vendor: str) -> str:
+        """未开通通报的会话只放行 sub / help，其余返回拒绝提示。"""
+        if self._session_allowed(event):
+            return ""
+        return self._deny_hint(vendor)
 
-    async def _cmd_help(self, event, args):
-        return HELP_TEXT
+    async def _do_help(self, event: AstrMessageEvent, vendor: str) -> str:
+        return _help_text(vendor)
 
-    async def _cmd_status(self, event, args):
+    async def _do_status(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         try:
             status = await self._api("/api/status")
         except ApiError as exc:
             return ("❌ %s\n\n面板可能没开。托盘图标里打开面板，"
                     "并确认接口端口没被防火墙挡住。" % exc)
+        vendors = status.get("vendors") if isinstance(status, dict) else None
+        if isinstance(vendors, dict) and vendors.get(vendor):
+            info = vendors.get(vendor) or {}
+            merged = dict(status)
+            merged.update({
+                "progress": info.get("progress") or {},
+                "accounts": info.get("accounts") or [],
+                "lastRun": info.get("lastRun"),
+                "vendor": vendor,
+                "vendorLabel": VENDOR_NAMES.get(vendor, vendor),
+            })
+            status = merged
+        elif status.get("vendor") and status.get("vendor") != vendor:
+            return ("⚠️ 面板当前上报的是 %s 数据，没有 %s 的数据；请确认面板已升级并切到该平台。"
+                    % (status.get("vendorLabel") or status.get("vendor"),
+                       VENDOR_NAMES.get(vendor, vendor)))
         if not status.get("progress"):
-            return "面板刚启动，还没整理出状态，过几秒再发 /trae st。"
-        return self._format_status(status)
+            cmd = "wb" if vendor == "workbuddy" else "trae"
+            return "面板刚启动，还没整理出状态，过几秒再发 /%s st。" % cmd
+        return self._format_status(status, vendor)
 
-    async def _cmd_checkin(self, event, args):
+    async def _do_checkin(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         if not self._allow_checkin(event):
             return "⛔ 只有管理员能触发签到"
         try:
-            result = await self._api("/api/checkin", "POST",
-                                     {"reason": "QQ %s" % (event.get_sender_id() or "")})
+            result = await self._api("/api/checkin", "POST", {
+                "reason": "QQ %s" % (event.get_sender_id() or ""),
+                "vendor": vendor,
+            })
         except ApiError as exc:
             return "❌ %s" % exc
         if not result.get("ok"):
             return "⚠️ %s" % (result.get("error") or "面板拒绝了这次请求")
+        cmd = "wb" if vendor == "workbuddy" else "trae"
         tail = ("完成后会通报结果。" if self.targets
-                else "当前没有订阅会话，想看结果先发 /trae sub。")
-        return "🚀 已通知面板开始签到，%s" % tail
+                else "当前没有订阅会话，想看结果先发 /%s sub。" % cmd)
+        return "🚀 已通知面板开始 %s 签到，%s" % (VENDOR_NAMES.get(vendor, vendor), tail)
 
-    async def _cmd_log(self, event, args):
-        limit = _to_int(args[0] if args else None,
-                        int(self._cfg("max_log_lines", 30)))
-        limit = max(5, min(200, limit))
+    async def _do_log(self, event: AstrMessageEvent, vendor: str, count: int = 0) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
+        default = int(self._cfg("max_log_lines", 30) or 30)
+        limit = max(5, min(200, int(count or 0) or default))
         try:
             result = await self._api("/api/logs?limit=%d" % limit)
         except ApiError as exc:
@@ -355,43 +469,54 @@ class TraeCheckinPlugin(Star):
             text = text[-3000:]
         return "📄 最近 %d 行日志：\n%s" % (len(lines), text)
 
-    async def _cmd_accounts(self, event, args):
+    async def _do_accounts(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
+        cmd = "wb" if vendor == "workbuddy" else "trae"
         try:
-            result = await self._api("/api/accounts")
+            result = await self._api("/api/accounts?vendor=%s" % vendor)
         except ApiError as exc:
             return "❌ %s" % exc
         accounts = result.get("accounts") or []
+        label = VENDOR_NAMES.get(vendor, vendor)
         if not accounts:
-            return "面板里还没有账号。发 /trae add 看怎么加。"
-        lines = ["👥 共 %d 个账号：" % len(accounts)]
+            return "%s 面板里还没有账号。发 /%s add 看怎么加。" % (label, cmd)
+        lines = ["👥 %s 共 %d 个账号：" % (label, len(accounts))]
         for index, acc in enumerate(accounts[:30], 1):
             icon = {"done": "✅", "pending": "⏳",
                     "cooldown": "🕒", "off": "⏸"}.get(acc.get("state"), "•")
-            line = "%d. %s %s · %s" % (index, icon, acc.get("name") or "账号",
-                                       acc.get("stateText") or "")
+            name = acc.get("name") or "账号"
+            if acc.get("regionLabel"):
+                name = "%s（%s）" % (name, acc.get("regionLabel"))
+            line = "%d. %s %s · %s" % (index, icon, name, acc.get("stateText") or "")
             if acc.get("credits") not in (None, ""):
                 line += " · 余额 %s" % acc.get("credits")
             lines.append(line)
         return "\n".join(lines)
 
-    async def _cmd_time(self, event, args):
-        if not args:
+    async def _do_time(self, event: AstrMessageEvent, vendor: str, value: str = "") -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
+        cmd = "wb" if vendor == "workbuddy" else "trae"
+        if not value:
             try:
                 result = await self._api("/api/schedule")
             except ApiError as exc:
                 return "❌ %s" % exc
-            return "⏰ 定时签到：%s\n改时间发 /trae time 00:02" % (result.get("time") or "-")
+            return "⏰ 定时签到：%s\n改时间发 /%s time 00:02" % (result.get("time") or "-", cmd)
         if not self._allow_admin(event):
             return "⛔ 只有管理员能改定时时间"
         try:
-            result = await self._api("/api/schedule", "POST", {"time": args[0]})
+            result = await self._api("/api/schedule", "POST", {"time": value})
         except ApiError as exc:
             return "❌ %s" % exc
         if not result.get("ok"):
             return "⚠️ %s" % (result.get("error") or "改时间失败")
         return "✅ 定时签到已改为 %s，已写回面板配置" % result.get("time")
 
-    async def _cmd_sub(self, event, args):
+    async def _do_sub(self, event: AstrMessageEvent, vendor: str) -> str:
         if self._matching_targets(event):
             return "这个会话已经在通报列表里了，所有指令现在都能用。"
         ok, why = await self._can_manage(event, "开通通报")
@@ -404,36 +529,43 @@ class TraeCheckinPlugin(Star):
         self._save_config()
         return "✅ 已订阅，签到结果会发到这里，所有指令已对当前会话开放。\n会话标识：%s" % umo
 
-    async def _cmd_unsub(self, event, args):
+    async def _do_unsub(self, event: AstrMessageEvent, vendor: str) -> str:
         matched = self._matching_targets(event)
         if not matched:
             return "这个会话本来就没订阅。"
         ok, why = await self._can_manage(event, "取消通报")
         if not ok:
             return why
-        targets = [item for item in self.targets if item not in matched]
-        self.config["notify_targets"] = targets
+        self.config["notify_targets"] = [item for item in self.targets if item not in matched]
         self._save_config()
         return "✅ 已取消订阅，当前会话的指令也已停用。"
 
-    async def _cmd_subs(self, event, args):
+    async def _do_subs(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         targets = self.targets
         if not targets:
-            return "还没有订阅会话，在当前会话发 /trae sub 即可。"
+            return "还没有订阅会话，在当前会话发 /trae sub（或 /wb sub）即可。"
         lines = ["📮 共 %d 个通报会话：" % len(targets)]
         lines += ["%d. %s" % (i, t) for i, t in enumerate(targets, 1)]
         return "\n".join(lines)
 
-    async def _cmd_auto(self, event, args):
+    async def _do_auto(self, event: AstrMessageEvent, vendor: str, mode: str = "") -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         if not self._allow_admin(event):
             return "⛔ 只有管理员能改通报开关"
-        text = (args[0].lower() if args else "")
+        cmd = "wb" if vendor == "workbuddy" else "trae"
+        text = str(mode or "").lower()
         if text in ("on", "开", "1", "true"):
             want = True
         elif text in ("off", "关", "0", "false"):
             want = False
         else:
-            return ("用法：/trae auto on 或 /trae auto off\n当前：成功 %s · 失败 %s" % (
+            return ("用法：/%s auto on 或 /%s auto off\n当前：成功 %s · 失败 %s" % (
+                cmd, cmd,
                 "开" if self._cfg("notify_on_success", True) else "关",
                 "开" if self._cfg("notify_on_failure", True) else "关"))
         self.config["notify_on_success"] = want
@@ -441,18 +573,45 @@ class TraeCheckinPlugin(Star):
         self._save_config()
         return "✅ 自动通报已%s" % ("打开" if want else "关闭")
 
-    async def _cmd_test(self, event, args):
+    async def _do_test(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         ok, why = await self._can_manage(event, "发送测试通报")
         if not ok:
             return why
         if not self.targets:
-            return "先发 /trae sub 订阅当前会话。"
+            cmd = "wb" if vendor == "workbuddy" else "trae"
+            return "先发 /%s sub 订阅当前会话。" % cmd
         await self._broadcast("🧪 这是一条测试通报。\n时间：%s\n会话数：%d" % (
             _fmt_ts(datetime.now(BJ_TZ).isoformat(timespec="seconds")),
             len(self.targets)))
         return "已向 %d 个会话发送测试消息。" % len(self.targets)
 
-    async def _cmd_ping(self, event, args):
+    async def _do_add(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
+        if vendor == "workbuddy":
+            return ("WorkBuddy 账号要在装了客户端的机器上操作，机器人这边改不了：\n"
+                    "1. 打开签到面板，切到 WorkBuddy\n"
+                    "2. 点「读取本机账号」，自动解密国内版 / 国际版客户端登录态并入库\n"
+                    "   或点「添加账号」→ 浏览器授权 / 手动填 token\n"
+                    "3. 多账号就在客户端切到对应账号后重复第 2 步\n"
+                    "4. 加完回这里发 /wb st 确认进度\n\n"
+                    "面板按「国内版 / 国际版」分组管理，切换账号只会重写对应版本客户端的登录态，不会串版本。")
+        return ("账号只能在客户端加，机器人这边改不了：\n"
+                "1. 在装了 Trae 客户端的机器上打开签到面板\n"
+                "2. 点「读取本机账号」，面板会从客户端配置里取 refreshToken 与设备号\n"
+                "3. 多个账号就切到对应客户端账号后重复这一步\n"
+                "4. 加完回这里发 /trae st 确认进度\n\n"
+                "为什么不让机器人加：refreshToken 与设备私钥必须和本机客户端一致，"
+                "远程填进去的换个设备就 20403。")
+
+    async def _do_ping(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         start = time.perf_counter()
         try:
             result = await self._api("/api/ping")
@@ -462,38 +621,39 @@ class TraeCheckinPlugin(Star):
         return ("✅ 面板在线，接口 v%s，往返 %d ms\n地址：%s"
                 % (result.get("api") or "?", cost, self.api_base))
 
-    async def _cmd_add(self, event, args):
-        return ("账号只能在客户端加，机器人这边改不了：\n"
-                "1. 在装了 Trae 客户端的机器上打开签到面板\n"
-                "2. 点「读取本机账号」，面板会从客户端配置里取 refreshToken 与设备号\n"
-                "3. 多个账号就切到对应客户端账号后重复这一步\n"
-                "4. 加完回这里发 /trae st 确认进度\n\n"
-                "为什么不让机器人加：refreshToken 与设备私钥必须和本机客户端一致，"
-                "远程填进去的换个设备就 20403。")
-
-    async def _cmd_reload(self, event, args):
+    async def _do_reload(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         if not self._allow_admin(event):
             return "⛔ 只有机器人管理员能重载插件"
         asyncio.create_task(self._reload_later(str(event.unified_msg_origin)))
         return "🔄 正在重载插件，几秒后回一条结果。"
 
-    async def _reload_later(self, umo):
+    async def _reload_later(self, umo: str) -> None:
         await asyncio.sleep(1)
         ok, err = False, "插件管理器不可用"
         try:
-            manager = getattr(self.context, "_star_manager", None)
-            if manager is not None:
-                ok, err = await manager.reload(PLUGIN_NAME)
-        except Exception as exc:                        # noqa: BLE001
+            reload_star = getattr(self.context, "reload_star", None)
+            if reload_star is not None:
+                ok, err = await reload_star(PLUGIN_NAME)
+            else:
+                manager = getattr(self.context, "_star_manager", None)
+                if manager is not None:
+                    ok, err = await manager.reload(PLUGIN_NAME)
+        except Exception as exc:  # noqa: BLE001
             ok, err = False, str(exc)
         text = ("✅ 重载完成，插件 %s 已生效" % PLUGIN_VERSION if ok
                 else "❌ 重载失败：%s" % (err or "未知错误"))
         try:
             await self.context.send_message(umo, MessageChain().message(text))
-        except Exception as exc:                        # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.warning("Trae 重载结果发送失败：%s", exc)
 
-    async def _cmd_version(self, event, args):
+    async def _do_version(self, event: AstrMessageEvent, vendor: str) -> str:
+        denied = self._guard(event, vendor)
+        if denied:
+            return denied
         panel = "未连接"
         try:
             result = await self._api("/api/ping")
@@ -503,20 +663,178 @@ class TraeCheckinPlugin(Star):
         return ("插件 %s\n面板 %s\n地址 %s\n订阅 %d 个会话"
                 % (PLUGIN_VERSION, panel, self.api_base, len(self.targets)))
 
+    # ---------- 指令组：/trae ----------
+    @filter.command_group("trae")
+    def trae(self):
+        """Trae 自动签到：状态、远程签到、账号、日志与通报订阅"""
+
+    @trae.command("st", alias={"status", "状态", "stut"})
+    async def trae_st(self, event: AstrMessageEvent):
+        """查看 Trae 面板状态与今日签到进度"""
+        yield event.plain_result(await self._do_status(event, "trae"))
+
+    @trae.command("qd", alias={"checkin", "签到"})
+    async def trae_qd(self, event: AstrMessageEvent):
+        """立刻触发一轮 Trae 签到"""
+        yield event.plain_result(await self._do_checkin(event, "trae"))
+
+    @trae.command("log", alias={"logs", "日志"})
+    async def trae_log(self, event: AstrMessageEvent, count: int = 0):
+        """查看最近运行日志，可带行数：/trae log 50"""
+        yield event.plain_result(await self._do_log(event, "trae", count))
+
+    @trae.command("acc", alias={"accounts", "账号"})
+    async def trae_acc(self, event: AstrMessageEvent):
+        """查看 Trae 账号列表与当前积分"""
+        yield event.plain_result(await self._do_accounts(event, "trae"))
+
+    @trae.command("time", alias={"时间"})
+    async def trae_time(self, event: AstrMessageEvent, value: str = ""):
+        """查看或修改每日定时签到时间：/trae time 00:02"""
+        yield event.plain_result(await self._do_time(event, "trae", value))
+
+    @trae.command("sub", alias={"订阅"})
+    async def trae_sub(self, event: AstrMessageEvent):
+        """让当前会话订阅签到通报并开放全部指令"""
+        yield event.plain_result(await self._do_sub(event, "trae"))
+
+    @trae.command("unsub", alias={"取消订阅"})
+    async def trae_unsub(self, event: AstrMessageEvent):
+        """取消当前会话的签到通报"""
+        yield event.plain_result(await self._do_unsub(event, "trae"))
+
+    @trae.command("subs", alias={"订阅列表"})
+    async def trae_subs(self, event: AstrMessageEvent):
+        """查看已订阅通报的会话列表"""
+        yield event.plain_result(await self._do_subs(event, "trae"))
+
+    @trae.command("auto", alias={"自动通报"})
+    async def trae_auto(self, event: AstrMessageEvent, mode: str = ""):
+        """开关自动通报：/trae auto on 或 off"""
+        yield event.plain_result(await self._do_auto(event, "trae", mode))
+
+    @trae.command("test", alias={"测试"})
+    async def trae_test(self, event: AstrMessageEvent):
+        """向已订阅会话发送一条测试通报"""
+        yield event.plain_result(await self._do_test(event, "trae"))
+
+    @trae.command("add", alias={"添加账号", "加号"})
+    async def trae_add(self, event: AstrMessageEvent):
+        """查看如何添加 Trae 账号"""
+        yield event.plain_result(await self._do_add(event, "trae"))
+
+    @trae.command("ping", alias={"连通"})
+    async def trae_ping(self, event: AstrMessageEvent):
+        """测试插件与签到面板的接口连通"""
+        yield event.plain_result(await self._do_ping(event, "trae"))
+
+    @trae.command("reload", alias={"重载"})
+    async def trae_reload(self, event: AstrMessageEvent):
+        """重载本插件（仅机器人管理员）"""
+        yield event.plain_result(await self._do_reload(event, "trae"))
+
+    @trae.command("ver", alias={"version", "版本"})
+    async def trae_ver(self, event: AstrMessageEvent):
+        """查看插件与面板版本信息"""
+        yield event.plain_result(await self._do_version(event, "trae"))
+
+    @trae.command("help", alias={"帮助", "?"})
+    async def trae_help(self, event: AstrMessageEvent):
+        """查看 Trae 签到指令帮助"""
+        yield event.plain_result(await self._do_help(event, "trae"))
+
+    # ---------- 指令组：/wb（别名 /workbuddy） ----------
+    @filter.command_group("wb", alias={"workbuddy"})
+    def wb(self):
+        """WorkBuddy 自动签到：状态、远程签到、账号、日志与通报订阅"""
+
+    @wb.command("st", alias={"status", "状态", "stut"})
+    async def wb_st(self, event: AstrMessageEvent):
+        """查看 WorkBuddy 面板状态与今日签到进度"""
+        yield event.plain_result(await self._do_status(event, "workbuddy"))
+
+    @wb.command("qd", alias={"checkin", "签到"})
+    async def wb_qd(self, event: AstrMessageEvent):
+        """立刻触发一轮 WorkBuddy 签到"""
+        yield event.plain_result(await self._do_checkin(event, "workbuddy"))
+
+    @wb.command("log", alias={"logs", "日志"})
+    async def wb_log(self, event: AstrMessageEvent, count: int = 0):
+        """查看最近运行日志，可带行数：/wb log 50"""
+        yield event.plain_result(await self._do_log(event, "workbuddy", count))
+
+    @wb.command("acc", alias={"accounts", "账号"})
+    async def wb_acc(self, event: AstrMessageEvent):
+        """查看 WorkBuddy 账号列表与当前积分"""
+        yield event.plain_result(await self._do_accounts(event, "workbuddy"))
+
+    @wb.command("time", alias={"时间"})
+    async def wb_time(self, event: AstrMessageEvent, value: str = ""):
+        """查看或修改每日定时签到时间：/wb time 00:02"""
+        yield event.plain_result(await self._do_time(event, "workbuddy", value))
+
+    @wb.command("sub", alias={"订阅"})
+    async def wb_sub(self, event: AstrMessageEvent):
+        """让当前会话订阅签到通报并开放全部指令"""
+        yield event.plain_result(await self._do_sub(event, "workbuddy"))
+
+    @wb.command("unsub", alias={"取消订阅"})
+    async def wb_unsub(self, event: AstrMessageEvent):
+        """取消当前会话的签到通报"""
+        yield event.plain_result(await self._do_unsub(event, "workbuddy"))
+
+    @wb.command("subs", alias={"订阅列表"})
+    async def wb_subs(self, event: AstrMessageEvent):
+        """查看已订阅通报的会话列表"""
+        yield event.plain_result(await self._do_subs(event, "workbuddy"))
+
+    @wb.command("auto", alias={"自动通报"})
+    async def wb_auto(self, event: AstrMessageEvent, mode: str = ""):
+        """开关自动通报：/wb auto on 或 off"""
+        yield event.plain_result(await self._do_auto(event, "workbuddy", mode))
+
+    @wb.command("test", alias={"测试"})
+    async def wb_test(self, event: AstrMessageEvent):
+        """向已订阅会话发送一条测试通报"""
+        yield event.plain_result(await self._do_test(event, "workbuddy"))
+
+    @wb.command("add", alias={"添加账号", "加号"})
+    async def wb_add(self, event: AstrMessageEvent):
+        """查看如何添加 WorkBuddy 账号"""
+        yield event.plain_result(await self._do_add(event, "workbuddy"))
+
+    @wb.command("ping", alias={"连通"})
+    async def wb_ping(self, event: AstrMessageEvent):
+        """测试插件与签到面板的接口连通"""
+        yield event.plain_result(await self._do_ping(event, "workbuddy"))
+
+    @wb.command("reload", alias={"重载"})
+    async def wb_reload(self, event: AstrMessageEvent):
+        """重载本插件（仅机器人管理员）"""
+        yield event.plain_result(await self._do_reload(event, "workbuddy"))
+
+    @wb.command("ver", alias={"version", "版本"})
+    async def wb_ver(self, event: AstrMessageEvent):
+        """查看插件与面板版本信息"""
+        yield event.plain_result(await self._do_version(event, "workbuddy"))
+
+    @wb.command("help", alias={"帮助", "?"})
+    async def wb_help(self, event: AstrMessageEvent):
+        """查看 WorkBuddy 签到指令帮助"""
+        yield event.plain_result(await self._do_help(event, "workbuddy"))
+
     # ---------- 权限 ----------
-    def _session_allowed(self, event: AstrMessageEvent, action: str) -> bool:
-        """未开通通报的会话只能用 sub / help，其余指令统一拒绝。"""
-        if action in self.OPEN_ACTIONS:
-            return True
+    def _session_allowed(self, event: AstrMessageEvent) -> bool:
         if not bool(self._cfg("only_subscribed", True)):
             return True
         return self._is_subscribed(event)
 
     @staticmethod
-    def _deny_hint() -> str:
+    def _deny_hint(vendor: str = "trae") -> str:
+        cmd = "wb" if vendor == "workbuddy" else "trae"
         return ("⛔ 当前会话还没开通通报。\n"
-                "插件只对已开通通报的群聊 / 私聊开放，先发 /trae sub 开通："
-                "群里需要群主或管理员，私聊直接发即可。")
+                "插件只对已开通通报的群聊 / 私聊开放，先发 /%s sub 开通："
+                "群里需要群主或管理员，私聊直接发即可。" % cmd)
 
     def _is_subscribed(self, event: AstrMessageEvent) -> bool:
         return bool(self._matching_targets(event))
@@ -552,7 +870,7 @@ class TraeCheckinPlugin(Star):
         is_admin = False
         try:
             is_admin = bool(event.is_admin())
-        except Exception:                               # noqa: BLE001
+        except Exception:  # noqa: BLE001
             pass
         if admins:
             return sender in admins or is_admin
@@ -563,7 +881,7 @@ class TraeCheckinPlugin(Star):
             return True
         return self._allow_admin(event)
 
-    async def _can_manage(self, event: AstrMessageEvent, action="这个操作"):
+    async def _can_manage(self, event: AstrMessageEvent, action: str = "这个操作"):
         """群聊里要求群主/管理员；私聊不限；机器人管理员始终放行。"""
         group_id = str(event.get_group_id() or "")
         if not group_id:
@@ -588,40 +906,7 @@ class TraeCheckinPlugin(Star):
                                              user_id=_as_id(sender), no_cache=True)
                 if isinstance(info, dict) and str(info.get("role") or "") in ("owner", "admin"):
                     return True, ""
-            except Exception as exc:                    # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 logger.debug("Trae 查询群成员身份失败：%s", exc)
         return False, ("⛔ 群里%s需要群主或管理员权限。\n"
                        "私聊我直接发就行。" % action)
-
-
-def _split_umo(target: str):
-    """拆 platform:message_type:session_id，格式不对时返回空串。"""
-    parts = str(target or "").split(":", 2)
-    if len(parts) != 3:
-        return "", "", ""
-    return parts[0], parts[1], parts[2]
-
-
-def _as_id(value):
-    text = str(value or "").strip()
-    return int(text) if text.isdigit() else text
-
-
-def _to_int(value, default):
-    try:
-        return int(str(value).strip())
-    except (TypeError, ValueError):
-        return default
-
-
-def _fmt_ts(value) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return "-"
-    try:
-        moment = datetime.fromisoformat(text)
-    except ValueError:
-        return text
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=BJ_TZ)
-    return moment.astimezone(BJ_TZ).strftime("%m-%d %H:%M")

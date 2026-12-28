@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "accounts": [
+    {
+      "name": "国内主号",
+      "uid": "replace-with-workbuddy-uid",
+      "uin": "100000000",
+      "region": "cn",
+      "domain": "www.workbuddy.cn",
+      "accessToken": "REPLACE_WITH_ACCESS_TOKEN",
+      "refreshToken": "REPLACE_WITH_REFRESH_TOKEN",
+      "expiresAt": 0,
+      "enabled": true,
+      "source": "手动填写",
+      "accountMeta": {
+        "uid": "replace-with-workbuddy-uid",
+        "uin": "100000000",
+        "nickname": "国内主号"
+      },
+      "authMeta": {
+        "accessToken": "REPLACE_WITH_ACCESS_TOKEN",
+        "refreshToken": "REPLACE_WITH_REFRESH_TOKEN",
+        "domain": "www.workbuddy.cn",
+        "tokenType": "Bearer"
+      },
+      "encryptedFields": [
+        "account.nickname",
+        "auth.accessToken",
+        "auth.refreshToken"
+      ]
+    },
+    {
+      "name": "国际号",
+      "uid": "replace-with-workbuddy-ai-uid",
+      "uin": "200000000",
+      "region": "global",
+      "domain": "www.workbuddy.ai",
+      "accessToken": "REPLACE_WITH_ACCESS_TOKEN",
+      "refreshToken": "REPLACE_WITH_REFRESH_TOKEN",
+      "expiresAt": 0,
+      "enabled": true,
+      "source": "手动填写",
+      "accountMeta": {
+        "uid": "replace-with-workbuddy-ai-uid",
+        "uin": "200000000",
+        "nickname": "国际号"
+      },
+      "authMeta": {
+        "accessToken": "REPLACE_WITH_ACCESS_TOKEN",
+        "refreshToken": "REPLACE_WITH_REFRESH_TOKEN",
+        "domain": "www.workbuddy.ai",
+        "tokenType": "Bearer"
+      },
+      "encryptedFields": [
+        "account.nickname",
+        "auth.accessToken",
+        "auth.refreshToken"
+      ]
+    }
+  ],
+  "push": {
+    "qywxToken": "",
+    "plusplusToken": ""
+  },
+  "schedule": {
+    "time": "00:02",
+    "retryEnabled": true,
+    "retryIntervalMin": 60,
+    "retryMax": 6,
+    "retryDeadline": "23:30",
+    "catchUp": true
+  },
+  "api": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 8791,
+    "token": ""
+  },
+  "ui": {
+    "theme": "light",
+    "vendor": "workbuddy"
+  },
+  "lastAutoDate": ""
+}

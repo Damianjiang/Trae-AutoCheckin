@@ -249,13 +249,23 @@ PLUSPLUS_TOKEN = (os.getenv('PLUSPLUS_TOKEN') or os.getenv('PLUSHPLUS_TOKEN') or
 QYWX_TOKEN = os.getenv('QYWX_TOKEN') or os.getenv('WECHAT_WEBHOOK') or ''
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEVICE_ID_FILE = os.path.join(HERE, '.trae_device_ids.json')
-# 签到专用设备号（客户端真实注册号）：与续期身份分开记，客户端登录态变了也不丢。
-CHECKIN_DEVICE_FILE = os.path.join(HERE, '.trae_checkin_devices.json')
-STATE_FILE = os.path.join(HERE, '.trae_checkin_state.json')
-# 刷新后的 token 缓存：Trae 每次续期都会轮换 refreshToken，青龙里
-# TRAE_ACCOUNTS 是静态的，必须靠本文件记住最新的 token 对，否则会越刷越失效。
-TOKEN_CACHE_FILE = os.path.join(HERE, '.trae_token_cache.json')
+# 配置/运行数据统一收进 config/ 与 data/；单独拷贝本脚本到青龙时仍回退到同目录旧文件名
+try:
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import paths as _paths
+    DEVICE_ID_FILE = _paths.trae_device_ids_file()
+    # 签到专用设备号（客户端真实注册号）：与续期身份分开记，客户端登录态变了也不丢。
+    CHECKIN_DEVICE_FILE = _paths.trae_checkin_devices_file()
+    STATE_FILE = _paths.trae_state_file()
+    # 刷新后的 token 缓存：Trae 每次续期都会轮换 refreshToken，青龙里
+    # TRAE_ACCOUNTS 是静态的，必须靠本文件记住最新的 token 对，否则会越刷越失效。
+    TOKEN_CACHE_FILE = _paths.trae_token_cache_file()
+except Exception:
+    DEVICE_ID_FILE = os.path.join(HERE, '.trae_device_ids.json')
+    CHECKIN_DEVICE_FILE = os.path.join(HERE, '.trae_checkin_devices.json')
+    STATE_FILE = os.path.join(HERE, '.trae_checkin_state.json')
+    TOKEN_CACHE_FILE = os.path.join(HERE, '.trae_token_cache.json')
 
 
 # ══════════════════ tc 解密（仅读桌面端凭据时用得到） ══════════════════
@@ -1795,7 +1805,9 @@ def push(title, text):
 def checkin_account(acc, cache):
     name = acc.get('_name') or acc.get('name') or acc.get('uid') or '(未知)'
     result = {'name': name, 'uid': acc.get('uid', '-'), 'icon': '✅',
-              'status': '失败', 'credits': '-', 'detail': '', '_claimed': False}
+              'status': '失败', 'credits': '-', 'detail': '', '_claimed': False,
+              'credits_before': None, 'credits_after': None,
+              'credits_delta': None, 'gained': None}
 
     if not acc.get('accessToken'):
         ok, msg = ensure_token(acc, cache) if acc.get('refreshToken') else (False, '解密后无 token')
@@ -1830,6 +1842,8 @@ def checkin_account(acc, cache):
         result['icon'] = '☑️'
         result['status'] = '已签到'
         result['credits'] = pts if pts is not None else credits
+        if pts is not None:
+            result['credits_after'] = round(float(pts), 2)
         result['detail'] = ('今日已签，积分余额 %s' % _fmt(result['credits'])) if pts is not None \
             else '今日已签，积分 %s' % credits
         print('☑️  [结果] 今日已签到')
@@ -1857,6 +1871,16 @@ def checkin_account(acc, cache):
         print('🚫 [结果] 未开放签到')
         mark_done(_acct_key(acc), {'status': '未开放', 'credits': '-', 'at': bj()})
         return result
+
+    # 签到前先记一次余额：成功后用「签到前 → 签到后」给准确变动
+    pts_before = None
+    if os.getenv('TRAE_TRACK_CREDITS', '1').strip() != '0':
+        try:
+            pts_before = credits_summary(acc)
+        except Exception:
+            pts_before = None
+        if pts_before is not None:
+            result['credits_before'] = round(float(pts_before), 2)
 
     result['_claimed'] = True          # 只有真正发过 claim 才需要账号间错峰
     ok, code, msg, gained = claim_with_retry(acc, cache)
@@ -1893,14 +1917,34 @@ def checkin_account(acc, cache):
                 return result
         pts = credits_summary(acc)
         result['status'] = '签到成功'
+        result['gained'] = gained if gained else None
         gain = ('，本次 +%s 积分' % _fmt(gained)) if gained else ''
         if pts is not None:
-            result['credits'] = pts
-            result['detail'] = '签到成功%s，当前余额 %s' % (gain, _fmt(pts))
+            result['credits'] = round(float(pts), 2)
+            result['credits_after'] = round(float(pts), 2)
+            if pts_before is not None:
+                delta = round(float(pts) - float(pts_before), 2)
+                result['credits_delta'] = delta
+                result['detail'] = '签到成功%s，积分 %s → %s（%+.2f）' % (
+                    gain, _fmt(pts_before), _fmt(pts), delta)
+            else:
+                result['detail'] = '签到成功%s，当前余额 %s' % (gain, _fmt(pts))
         else:
             _, credits_after, _, _, _ = status_of(acc['accessToken'], acc['checkinDeviceId'])
             result['credits'] = credits_after if credits_after is not None else credits
-            result['detail'] = '签到成功（已回查确认），积分 %s → %s' % (credits, _fmt(result['credits']))
+            if credits_after is not None:
+                result['credits_after'] = round(float(credits_after), 2)
+                if pts_before is not None:
+                    delta = round(float(credits_after) - float(pts_before), 2)
+                    result['credits_delta'] = delta
+                    result['detail'] = '签到成功（已回查确认），积分 %s → %s（%+.2f）' % (
+                        _fmt(pts_before), _fmt(credits_after), delta)
+                else:
+                    result['detail'] = '签到成功（已回查确认），积分 %s → %s' % (
+                        credits, _fmt(result['credits']))
+            else:
+                result['detail'] = '签到成功（已回查确认），积分 %s → %s' % (
+                    credits, _fmt(result['credits']))
         print('🎉 [结果] 签到成功（已回查确认）')
     elif code in ALREADY_CODES:
         result['icon'] = '☑️'
@@ -2006,6 +2050,10 @@ def main():
             results.append({'name': acc.get('_name') or acc.get('name') or key,
                             'uid': acc.get('uid', '-'), 'icon': '☑️', 'status': '已签到',
                             'credits': rec.get('credits', '-'),
+                            'credits_before': rec.get('credits_before'),
+                            'credits_after': rec.get('credits_after'),
+                            'credits_delta': rec.get('credits_delta'),
+                            'gained': rec.get('gained'),
                             'detail': '今日已完成（%s），跳过请求' % rec.get('at', '-')})
             print('☑️  [%s] 今日已签到，跳过' % (acc.get('_name') or acc.get('name') or key))
         else:
@@ -2058,8 +2106,13 @@ def main():
                 prev_claimed = True     # 刚发过 claim，下一个账号照常错峰
                 continue
             if r['status'] in ('签到成功', '已签到'):
-                mark_done(_acct_key(acc), {'status': r['status'], 'credits': r.get('credits'),
-                                           'at': bj()})
+                mark_done(_acct_key(acc), {
+                    'status': r['status'], 'credits': r.get('credits'),
+                    'credits_before': r.get('credits_before'),
+                    'credits_after': r.get('credits_after'),
+                    'credits_delta': r.get('credits_delta'),
+                    'gained': r.get('gained'),
+                    'at': bj()})
             prev_claimed = bool(r.get('_claimed'))
             results.append(r)
         except Exception as e:
@@ -2083,6 +2136,22 @@ def main():
     # 逐账号明细也打到终端：只看汇总框时「失败 1」看不出原因，排障必须先能看到它
     for r in results:
         print('%s [%s] %s：%s' % (r['icon'], r['status'], r['name'], r['detail']))
+    # 给面板 / AstrBot 的机器可读结果（含签到前、签到后积分与变动）
+    for r in results:
+        payload = {
+            'vendor': 'trae',
+            'name': r.get('name'),
+            'uid': r.get('uid', '-'),
+            'status': r.get('status'),
+            'ok': r.get('status') not in ('待重试', '失败', '异常', '未开放', '鉴权失败'),
+            'credits': r.get('credits'),
+            'creditsBefore': r.get('credits_before'),
+            'creditsAfter': r.get('credits_after'),
+            'creditsDelta': r.get('credits_delta'),
+            'gained': r.get('gained'),
+            'detail': r.get('detail') or '',
+        }
+        print('@@RESULT@@ ' + json.dumps(payload, ensure_ascii=False, sort_keys=True))
     push('🤖 Trae SOLO 多账号签到', '\n'.join(out))
 
 

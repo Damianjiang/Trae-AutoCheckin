@@ -1,5 +1,39 @@
 # 更新日志
 
+## v1.5.1（2026-12-29）
+
+- 修复：WorkBuddy 签到结果不盲信本地 `state.json` 缓存。每轮先回查上游实时 `today_checked_in` 与积分余额，已签到账号如实报「今日已签到（连签 X 天）」并只显示当前真实积分，不再复述上一轮的 `+积分` 与余额变动；本地状态过期（上游未签）时自动走真实领取流程。
+- 修复：签到文案不再把活动每日额度当作本轮新增积分；新领取的账号只展示真实「签到前 → 签到后（变动）」。
+- WorkBuddy 账号管理：账号列表按「国内版 / 国际版」分组显示，增加「全部版本 / 国内版 / 国际版」筛选；切换账号确认框明确写出目标客户端与登录态路径，只结束并重启对应版本客户端，另一版本不受影响。
+- AstrBot 插件 **1.5.1**：通报区分「✅ 签到完成」与「✅ 今日已签到（本次无新增领取）」，明细用 ☑️ 标已签到账号且只显示当前真实积分，不虚报「本次 +X」；同步 v4 文档说明。
+
+## v1.5.0（2026-12-28）
+
+- 界面：**重做桌面面板视觉**。新增 `trae_ui.py` 自绘组件库（圆角卡片、胶囊按钮、开关、状态胶囊、分段平台切换、自绘账号列表、统一弹窗基类），浅色 / 深色双主题统一重绘；头部改为品牌深色 Hero + 渐变装饰条，窄屏自动把状态胶囊移到第二行并压缩标题，工具栏按钮自动换行；设置页改为圆角卡片分组，日志页改为终端风格；添加 / 编辑 / 授权进度 / 重命名弹窗全部换成新组件。
+- WorkBuddy 视图适配：账号行直接展示「国内版 / 国际版 + 登录域」，按平台切换空状态、提示与补签说明；添加账号弹窗国内版域名修正为 `www.workbuddy.cn`；「未开放」状态不再误标红；底栏「客户端当前」同时显示国内 / 国际两个客户端。
+- AstrBot 插件 **1.5.0（按 v4 规范重写）**：
+  - 移除已废弃的 `@register` 装饰器，改用 `Star` 子类自动注册 + 类文档字符串；
+  - `/trae` 与 `/wb`（别名 `/workbuddy`）改用 `@filter.command_group` + 子指令别名 + 类型注解参数（`/trae log 50`、`/wb time 00:05`），发 `/trae` 不带子指令由 AstrBot 自动列出指令树；
+  - 改用公共 API：`astrbot.api.event.MessageChain`、`StarTools.get_data_dir()`、`context.reload_star()`（低版本回退 `_star_manager`）；
+  - `metadata.yaml` 版本加引号并补充 `display_name / short_desc / category / tags / social_link`，新增插件 `logo.png`；`_conf_schema.json` 为令牌增加 `secret` 遮罩与 `obvious_hint`；README 同步；
+  - `/wb` 全部子指令与 `/trae` 对齐（st/qd/acc/log/time/sub/unsub/subs/auto/test/add/ping/reload/ver/help），帮助、定时、订阅提示按平台区分文案；已同步部署到本机 AstrBot 插件目录。
+- 清理：删除旧版「配置生成器」（HTML 页面 / 本地中继 / 启动脚本）及其测试，删除旧截图、过期日志与 `__pycache__`，`.gitignore` 同步；新增 11 张新界面截图。
+- 测试：移除配置生成器测试后剩余 55 项离线回归全部通过；新增界面冒烟验证（账号列表选择、凭据开关、按钮点击、主题切换、平台切换、签到结果回调、弹窗）。
+
+## v1.4.0（2026-12-28）
+
+- 新增：**主面板支持 WorkBuddy**，顶部一键切换 `Trae` / `WorkBuddy`；账号读取、添加、编辑、启停、删除、刷新积分、定时签到、自动补签、推送、运行日志全部对齐 Trae。
+- 新增：**WorkBuddy 国内版 + 国际版混用**。按登录域自动选择 `www.codebuddy.cn` / `www.workbuddy.ai` 等计费基址；签到走 `checkin-activity-status` → `daily-checkin` → 回查确认，余额走 `get-user-resource` 资源包求和。
+- 新增：**读取本机 WorkBuddy 登录态**。支持现行 `~/.workbuddy/auth/`、`~/.workbuddy-ai/auth/` 与旧 `CodeBuddyExtension` 目录；新版 `$wbEncrypted`（AES-256-GCM）字段通过客户端主程序取 at-rest 密钥后在本机内存中解密，纯标准库实现见 `wb_crypto.py`。
+- 新增：**WorkBuddy 添加 / 切换账号**。支持浏览器授权（国内 / 国际）、手动填写 token、冷切换客户端登录态（备份 → 按原格式重新加密写回 → 重启 → 校验 uid，失败回滚），不动聊天数据库。
+- 新增：**签到前后积分变动**。Trae / WorkBuddy 签到均记录 `creditsBefore / creditsAfter / creditsDelta / gained`，并输出 `@@RESULT@@` 结构化结果行。
+- 新增：**AstrBot 插件 1.4.0 支持双平台**。新增 `/wb`（别名 `/workbuddy`）指令组，与 `/trae` 共用订阅、定时与通报；签到成功通报携带「积分 签到前 → 签到后（变动）」。
+- 调整：**目录规整**。配置集中到 `config/`（`trae_gui_config.json`、`workbuddy_gui_config.json` 及 `*.example.json`），运行状态 / token 缓存 / 换号备份集中到 `data/`；旧根目录文件首次运行自动迁移。新增 `paths.py` 统一管理路径。
+- 清理：移除根目录历史 `.bak-*` 备份、重复插件数据目录、缓存与旧换号备份。
+- 新增：WorkBuddy 独立命令行脚本 `workbuddy_checkin.py`（`--check` 只读查看状态与余额）。
+- 对齐开源实现（pi-workbuddy-hub / workbuddy-account-hub / magpie-workbuddy）加固：续期改走登录域 `https://{domain}/v2/plugin/auth/token/refresh`（`X-Auth-Refresh-Source: plugin`、兼容 `data.data` 响应、令牌轮换立即落盘）；积分优先新版 `get-user-resource-summary` 并回退旧接口；网关请求统一浏览器 UA 避免 403/10085；真实账号在客户端运行时禁止抢刷 refreshToken，同 uid 客户端已续期时直接采用新 token。
+- 修复：WorkBuddy `daily-checkin` 对已签到账号实测返回 HTTP 400 + 业务码 `10001`（「今天已签到，请明天再来」），此前会当请求失败抛出；现在同时识别 `1001/10001` 与文案，归为「已签到」并正常展示积分，不再误报失败。
+
 ## v1.3.0（2026-12-05）
 
 - 修复：AstrBot 插件的权限校验形同虚设。以前任何没开通通报的群和私聊都能直接 `/trae qd` 让面板签到、查状态日志；现在只有已开通通报的会话能用指令，其余会话只能发 `/trae sub` 和 `/trae help`，其他一律拒绝并提示先开通。

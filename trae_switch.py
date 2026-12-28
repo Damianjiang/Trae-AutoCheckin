@@ -22,7 +22,11 @@ KEY_SERVER = 'iCubeServerData://icube.cloudide'
 PREFIX_DC = 'iCubeAuthInfo://icube-dc:'
 STORAGE_REL = 'User/globalStorage/storage.json'
 HOST = 'https://api.trae.cn'
-BACKUP_ROOT = os.path.join(HERE, '.trae_switch_backups')
+try:
+    import paths as _paths
+    BACKUP_ROOT = _paths.trae_switch_backups_dir()
+except Exception:
+    BACKUP_ROOT = os.path.join(HERE, '.trae_switch_backups')
 
 # 扫描载体时跳过的目录（体积大且与账号身份无关）
 EXCLUDE_DIRS = {d.lower() for d in (
@@ -581,7 +585,10 @@ def rollback(backup_dir, root=None, relaunch=True, log=None):
 # 命令行
 def _load_panel_accounts():
     try:
-        with open(os.path.join(HERE, 'trae_gui_config.json'), 'r', encoding='utf-8') as fh:
+        cfg_path = os.path.join(HERE, 'config', 'trae_gui_config.json')
+        if not os.path.isfile(cfg_path):
+            cfg_path = os.path.join(HERE, 'trae_gui_config.json')
+        with open(cfg_path, 'r', encoding='utf-8') as fh:
             cfg = json.load(fh)
         return [a for a in (cfg.get('accounts') or []) if isinstance(a, dict)]
     except Exception:

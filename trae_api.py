@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-API_VERSION = '1.0'
+API_VERSION = '1.1'
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 8791
 
@@ -202,7 +202,12 @@ class TraeApiServer:
             return 200, self.backend.status()
 
         if path == '/api/accounts' and method == 'GET':
-            return 200, {'ok': True, 'accounts': self.backend.accounts()}
+            vendor = str((query.get('vendor') or [''])[0] or '').strip() or None
+            try:
+                accounts = self.backend.accounts(vendor)
+            except TypeError:
+                accounts = self.backend.accounts()
+            return 200, {'ok': True, 'vendor': vendor, 'accounts': accounts}
 
         if path == '/api/schedule':
             if method == 'GET':
@@ -213,7 +218,11 @@ class TraeApiServer:
 
         if path == '/api/checkin' and method == 'POST':
             reason = str(body.get('reason') or '外部触发')[:60]
-            return 200, self.backend.trigger(reason)
+            vendor = str(body.get('vendor') or '').strip() or None
+            try:
+                return 200, self.backend.trigger(reason, vendor)
+            except TypeError:
+                return 200, self.backend.trigger(reason)
 
         if path == '/api/events' and method == 'GET':
             if self.events is None:

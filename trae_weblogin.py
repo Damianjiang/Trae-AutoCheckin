@@ -16,7 +16,11 @@ import time
 import webbrowser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEVICE_FILE = os.path.join(HERE, '.trae_oauth_devices.json')
+try:
+    import paths as _paths
+    DEVICE_FILE = _paths.trae_oauth_devices_file()
+except Exception:
+    DEVICE_FILE = os.path.join(HERE, '.trae_oauth_devices.json')
 LINE = 'trae'                 # IDE 线；SOLO 线换成 'solo'
 PREFERRED_PORT = 17388        # 官网优先探测这个端口；占了就换随机端口（回调 URI 会带上真实端口）
 

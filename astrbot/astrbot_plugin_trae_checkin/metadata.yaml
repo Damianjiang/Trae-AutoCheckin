@@ -1,7 +1,16 @@
 name: astrbot_plugin_trae_checkin
-desc: Trae 自动签到面板的 QQ 助手：远程触发签到、查状态与日志、定时签到成功/失败通报（走面板本地端口）
-version: 1.2.0
 author: Damianjiang
+version: "1.5.1"
+desc: |-
+  Trae / WorkBuddy 自动签到面板的助手插件：通过面板本地接口远程触发签到、查看状态与账号余额、读取运行日志，并在每轮签到结束后把结果通报到订阅的群聊或私聊。
+display_name: Trae / WorkBuddy 自动签到助手
+short_desc: 远程签到 Trae 与 WorkBuddy，自动把结果推送到 QQ 群或私聊
 repo: https://github.com/Damianjiang/Trae-AutoCheckin
-display_name: Trae 自动签到助手
+category: productivity
+tags:
+  - trae
+  - workbuddy
+  - 自动签到
+  - 签到通报
+social_link: https://github.com/Damianjiang
 astrbot_version: ">=4.16,<5"

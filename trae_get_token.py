@@ -253,6 +253,7 @@ def cache_files():
         yield env
     here = os.path.dirname(os.path.abspath(__file__))
     yield os.path.join("/ql/data/config", ".trae_token_cache.json")
+    yield os.path.join(here, "data", "trae_token_cache.json")
     yield os.path.join(here, ".trae_token_cache.json")
     yield os.path.join(os.getcwd(), ".trae_token_cache.json")
 

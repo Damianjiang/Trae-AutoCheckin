@@ -190,15 +190,21 @@ def _cache_path():
     p = os.environ.get('TRAE_TOKEN_CACHE', '').strip()
     if p:
         return p
-    for cand in ('/ql/data/config/.trae_token_cache.json',
-                 os.path.join(os.path.dirname(os.path.abspath(__file__)), '.trae_token_cache.json')):
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        import paths as _paths
+        default = _paths.trae_token_cache_file()
+    except Exception:
+        default = os.path.join(here, '.trae_token_cache.json')
+    legacy = os.path.join(here, '.trae_token_cache.json')
+    for cand in ('/ql/data/config/.trae_token_cache.json', default, legacy):
         try:
             d = os.path.dirname(cand)
             if d and os.path.isdir(d):
                 return cand
         except Exception:
             pass
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), '.trae_token_cache.json')
+    return default
 
 
 def load_cache():

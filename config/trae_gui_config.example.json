@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "accounts": [
+    {
+      "name": "主号",
+      "uid": "1000000000000001",
+      "refreshToken": "REPLACE_WITH_REFRESH_TOKEN",
+      "accessToken": "",
+      "deviceId": "1234567890123456",
+      "realDeviceId": "1234567890123456",
+      "checkinDeviceId": "1234567890123456",
+      "client": "Trae CN",
+      "enabled": true,
+      "deviceKeyPem": "",
+      "devicePubPem": "",
+      "machineId": ""
+    }
+  ],
+  "device": {
+    "keyPem": "",
+    "pubPem": "",
+    "machineId": "",
+    "deviceId": "",
+    "name": "",
+    "model": "",
+    "brand": ""
+  },
+  "push": {
+    "qywxToken": "",
+    "plusplusToken": ""
+  },
+  "schedule": {
+    "time": "00:02",
+    "retryEnabled": true,
+    "retryIntervalMin": 60,
+    "retryMax": 6,
+    "retryDeadline": "23:30",
+    "catchUp": true
+  },
+  "api": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 8791,
+    "token": ""
+  },
+  "ui": {
+    "theme": "light",
+    "vendor": "trae"
+  },
+  "lastAutoDate": ""
+}

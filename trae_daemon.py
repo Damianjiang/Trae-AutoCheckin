@@ -24,11 +24,25 @@ import time
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CFG_FILE = os.getenv('TRAE_GUI_CONFIG', '').strip() or os.path.join(HERE, 'trae_gui_config.json')
+try:
+    import paths as _paths
+    _cfg_default = _paths.trae_config_file()
+    LOG_DIR = _paths.LOG_DIR
+    LOCK_FILE = _paths.daemon_lock_file()
+    STATE_FILE = _paths.trae_state_file()
+    _wb_cfg = _paths.workbuddy_config_file()
+    WB_STATE_FILE = _paths.workbuddy_state_file()
+except Exception:
+    _cfg_default = os.path.join(HERE, 'trae_gui_config.json')
+    LOG_DIR = os.path.join(HERE, 'logs')
+    LOCK_FILE = os.path.join(HERE, '.trae_daemon.lock')
+    STATE_FILE = os.path.join(HERE, '.trae_checkin_state.json')
+    _wb_cfg = os.path.join(HERE, 'config', 'workbuddy_gui_config.json')
+    WB_STATE_FILE = os.path.join(HERE, 'data', 'workbuddy_checkin_state.json')
+CFG_FILE = os.getenv('TRAE_GUI_CONFIG', '').strip() or _cfg_default
+WB_CFG_FILE = os.getenv('WORKBUDDY_GUI_CONFIG', '').strip() or _wb_cfg
 CHECKIN = os.path.join(HERE, 'trae_checkin.py')
-LOG_DIR = os.path.join(HERE, 'logs')
-LOCK_FILE = os.path.join(HERE, '.trae_daemon.lock')
-STATE_FILE = os.path.join(HERE, '.trae_checkin_state.json')
+WB_CHECKIN = os.path.join(HERE, 'workbuddy_checkin.py')
 TICK_SEC = 30
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CST = timezone(timedelta(hours=8))
@@ -179,6 +193,127 @@ def count_done(cfg):
 def all_done(cfg):
     done, total = count_done(cfg)
     return total > 0 and done >= total
+
+
+# ---------- WorkBuddy（国内 / 国际） ----------
+def load_wb_cfg():
+    with open(WB_CFG_FILE, 'r', encoding='utf-8') as fh:
+        return json.load(fh)
+
+
+def save_wb_cfg(cfg):
+    tmp = WB_CFG_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, WB_CFG_FILE)
+
+
+def wb_enabled_accounts(cfg):
+    return [a for a in (cfg.get('accounts') or [])
+            if a.get('enabled', True) and (a.get('accessToken') or a.get('refreshToken'))]
+
+
+def wb_acct_key(acc):
+    # 与 workbuddy_checkin.acct_key 保持一致：区域|uid，避免国内/国际撞键
+    uid = str(acc.get('uid') or '').strip()
+    domain = str(acc.get('domain') or '').strip().lower()
+    region = acc.get('region') or (
+        'global' if (domain.endswith('.workbuddy.ai') or domain == 'workbuddy.ai'
+                     or domain.endswith('.codebuddy.ai') or domain == 'codebuddy.ai') else 'cn')
+    if uid:
+        return '%s|%s' % (region, uid)
+    return str(acc.get('name') or '').strip() or 'default'
+
+
+def wb_done_keys():
+    try:
+        with open(WB_STATE_FILE, 'r', encoding='utf-8') as fh:
+            st = json.load(fh)
+    except Exception:
+        return {}
+    if str(st.get('date') or '') != now().strftime('%Y-%m-%d'):
+        return {}
+    return st.get('done') or {}
+
+
+def wb_count_done(cfg):
+    done = wb_done_keys()
+    accounts = wb_enabled_accounts(cfg)
+    return sum(1 for a in accounts if wb_acct_key(a) in done), len(accounts)
+
+
+def wb_all_done(cfg):
+    done, total = wb_count_done(cfg)
+    return total > 0 and done >= total
+
+
+def build_wb_payload(cfg):
+    accounts = []
+    for acc in wb_enabled_accounts(cfg):
+        item = {}
+        for key in ('accessToken', 'refreshToken', 'uid', 'uin', 'name', 'nickname',
+                    'region', 'domain', 'source', 'client', 'enterpriseId'):
+            value = str(acc.get(key) or '').strip()
+            if value:
+                item[key] = value
+        try:
+            expires = int(acc.get('expiresAt') or 0)
+        except Exception:
+            expires = 0
+        if expires:
+            item['expiresAt'] = expires
+        accounts.append(item)
+    payload = {}
+    if accounts:
+        payload['accounts'] = accounts
+    push = {k: v for k, v in (cfg.get('push') or {}).items() if str(v or '').strip()}
+    if push:
+        payload['push'] = push
+    return payload
+
+
+def run_wb_checkin(reason):
+    if not os.path.isfile(WB_CHECKIN):
+        log('[WorkBuddy] ❌ 找不到 workbuddy_checkin.py，无法签到')
+        return False, -1
+    try:
+        cfg = load_wb_cfg()
+        payload = build_wb_payload(cfg)
+    except Exception as e:
+        log('[WorkBuddy] ❌ 读取配置失败：%s' % e)
+        return False, -1
+    accounts = payload.get('accounts') or []
+    if not accounts:
+        log('[WorkBuddy] ❌ 没有可用账号')
+        return False, -1
+    env = os.environ.copy()
+    env.pop('WORKBUDDY_CONFIG', None)
+    env['WORKBUDDY_CONFIG'] = json.dumps(payload, ensure_ascii=False)
+    push = payload.get('push') or {}
+    if push.get('qywxToken'):
+        env['QYWX_TOKEN'] = str(push['qywxToken'])
+    if push.get('plusplusToken'):
+        env['PLUSPLUS_TOKEN'] = str(push['plusplusToken'])
+    env['PYTHONIOENCODING'] = 'utf-8'
+    env['PYTHONUNBUFFERED'] = '1'
+    log('')
+    log('▶ [WorkBuddy] 开始签到（%s），启用账号 %d 个' % (reason, len(accounts)))
+    try:
+        proc = subprocess.Popen([sys.executable, '-u', WB_CHECKIN], cwd=HERE, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                creationflags=CREATE_NO_WINDOW)
+    except Exception as e:
+        log('[WorkBuddy] ❌ 启动签到进程失败：%s' % e)
+        return False, -1
+    for raw in iter(proc.stdout.readline, b''):
+        line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+        if line.strip():
+            print(line, flush=True)
+            log(line, echo=False)
+    proc.wait()
+    code = proc.returncode
+    log('⏹ [WorkBuddy] 本轮结束：退出码 %s' % code)
+    return True, code
 
 
 # ---------- 交给签到脚本的配置 ----------
@@ -343,20 +478,100 @@ def tick(ctx):
             run_checkin('自动补签 第%d次' % ctx['retry_count'])
 
 
+def tick_wb(ctx):
+    """WorkBuddy（国内 / 国际混用）的定时 + 补签，规则与 Trae 完全一致。"""
+    cur = now()
+    today = cur.strftime('%Y-%m-%d')
+    if ctx['retry_date'] != today:
+        ctx['retry_date'] = today
+        ctx['retry_count'] = 0
+        ctx['retry_at'] = None
+    try:
+        cfg = load_wb_cfg()
+    except Exception as e:
+        log('⚠️ [WorkBuddy] 配置读取失败，稍后重试：%s' % e)
+        return
+    if not wb_enabled_accounts(cfg):
+        return
+    sch = schedule_of(cfg)
+    target = scheduled_today(sch)
+
+    if str(cfg.get('lastAutoDate') or '') != today and cur >= target:
+        if wb_all_done(cfg):
+            cfg['lastAutoDate'] = today
+            save_wb_cfg(cfg)
+            log('今日 WorkBuddy 账号均已签到，跳过定时任务')
+        elif sch['catchUp'] or cur < target + timedelta(minutes=15):
+            ok, _code = run_wb_checkin('每日定时 %02d:%02d' % parse_hhmm(sch['time']))
+            if ok:
+                cfg = load_wb_cfg()
+                cfg['lastAutoDate'] = today
+                save_wb_cfg(cfg)
+                log('到达定时时间 %02d:%02d，已开始 WorkBuddy 自动签到'
+                    % parse_hhmm(sch['time']))
+            else:
+                log('⚠️ WorkBuddy 自动签到未能启动，5 分钟后重试')
+                ctx['retry_at'] = cur + timedelta(minutes=5)
+
+    if sch['retryEnabled'] and ctx['retry_at'] is None and not wb_all_done(cfg):
+        if ctx['retry_count'] < sch['retryMax'] and str(cfg.get('lastAutoDate') or '') == today:
+            ctx['retry_at'] = cur + timedelta(minutes=sch['retryIntervalMin'])
+            log('已安排 WorkBuddy 自动补签：%s（今日第 %d/%d 次）'
+                % (ctx['retry_at'].strftime('%H:%M'), ctx['retry_count'] + 1, sch['retryMax']))
+
+    if ctx['retry_at'] and cur >= ctx['retry_at']:
+        ctx['retry_at'] = None
+        cfg = load_wb_cfg()
+        sch = schedule_of(cfg)
+        hh, mm = parse_hhmm(sch['retryDeadline'], (23, 30))
+        deadline = cur.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if cur >= deadline:
+            log('已过补签截止时间，今日不再重试 WorkBuddy')
+        elif ctx['retry_count'] >= sch['retryMax']:
+            log('已达到最大补签次数（%s 次），今日停止重试 WorkBuddy' % sch['retryMax'])
+        elif wb_all_done(cfg):
+            log('今日 WorkBuddy 账号均已签到，取消补签')
+        else:
+            ctx['retry_count'] += 1
+            log('开始 WorkBuddy 自动补签（第 %d 次）' % ctx['retry_count'])
+            run_wb_checkin('自动补签 第%d次' % ctx['retry_count'])
+
+
 def main():
     argv = sys.argv[1:]
     if '--check' in argv:
         cfg = load_cfg()
         done, total = count_done(cfg)
-        log('今日已签 %d/%d' % (done, total))
+        log('Trae 今日已签 %d/%d' % (done, total))
         for acc in enabled_accounts(cfg):
             log(' - %s：%s' % (acc.get('name') or acc.get('uid'),
                               '已签' if acct_key(acc) in done_keys() else '未签'))
+        if os.path.isfile(WB_CFG_FILE):
+            try:
+                wcfg = load_wb_cfg()
+                wdone, wtotal = wb_count_done(wcfg)
+                if wtotal:
+                    log('WorkBuddy 今日已签 %d/%d' % (wdone, wtotal))
+                    wstate = wb_done_keys()
+                    for acc in wb_enabled_accounts(wcfg):
+                        log(' - [WorkBuddy] %s：%s' % (acc.get('name') or acc.get('uid'),
+                                                      '已签' if wb_acct_key(acc) in wstate else '未签'))
+            except Exception as e:
+                log('⚠️ WorkBuddy 配置读取失败：%s' % e)
         return 0
 
     if '--once' in argv:
         ok, code = run_checkin('手动 / cron')
-        return 0 if ok and code == 0 else 1
+        result = ok and code == 0
+        if os.path.isfile(WB_CFG_FILE):
+            try:
+                if wb_enabled_accounts(load_wb_cfg()):
+                    wok, wcode = run_wb_checkin('手动 / cron')
+                    result = result and wok and wcode == 0
+            except Exception as e:
+                log('⚠️ WorkBuddy 配置读取失败：%s' % e)
+                result = False
+        return 0 if result else 1
 
     if not acquire_lock():
         return 1
@@ -365,10 +580,19 @@ def main():
         done, total = count_done(cfg)
         sch = schedule_of(cfg)
         log('')
-        log('🤖 Trae 签到调度器已启动（PID %d）' % os.getpid())
-        log('   定时 %s · 补签 %s · 今日已签 %d/%d · 配置文件 %s'
+        log('🤖 Trae / WorkBuddy 签到调度器已启动（PID %d）' % os.getpid())
+        log('   定时 %s · 补签 %s · Trae 今日已签 %d/%d · 配置 %s'
             % (sch['time'], '开启' if sch['retryEnabled'] else '关闭', done, total, CFG_FILE))
+        if os.path.isfile(WB_CFG_FILE):
+            try:
+                wcfg = load_wb_cfg()
+                wdone, wtotal = wb_count_done(wcfg)
+                if wtotal:
+                    log('   WorkBuddy 今日已签 %d/%d · 配置 %s' % (wdone, wtotal, WB_CFG_FILE))
+            except Exception:
+                pass
         ctx = {'retry_date': None, 'retry_count': 0, 'retry_at': None}
+        ctx_wb = {'retry_date': None, 'retry_count': 0, 'retry_at': None}
         while True:
             try:
                 tick(ctx)
@@ -376,6 +600,12 @@ def main():
                 raise
             except Exception as e:
                 log('⚠️ 调度异常：%s' % e)
+            try:
+                tick_wb(ctx_wb)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                log('⚠️ WorkBuddy 调度异常：%s' % e)
             time.sleep(TICK_SEC)
     except KeyboardInterrupt:
         log('收到中断，调度器退出')
