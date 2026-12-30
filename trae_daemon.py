@@ -24,6 +24,9 @@ import time
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import secure_store
 try:
     import paths as _paths
     _cfg_default = _paths.trae_config_file()
@@ -125,15 +128,11 @@ def release_lock():
 
 # ---------- 配置 ----------
 def load_cfg():
-    with open(CFG_FILE, 'r', encoding='utf-8') as fh:
-        return json.load(fh)
+    return secure_store.load_config_file(CFG_FILE, {})
 
 
 def save_cfg(cfg):
-    tmp = CFG_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, CFG_FILE)
+    secure_store.save_config_file(CFG_FILE, cfg)
 
 
 def schedule_of(cfg):
@@ -197,15 +196,11 @@ def all_done(cfg):
 
 # ---------- WorkBuddy（国内 / 国际） ----------
 def load_wb_cfg():
-    with open(WB_CFG_FILE, 'r', encoding='utf-8') as fh:
-        return json.load(fh)
+    return secure_store.load_config_file(WB_CFG_FILE, {})
 
 
 def save_wb_cfg(cfg):
-    tmp = WB_CFG_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, WB_CFG_FILE)
+    secure_store.save_config_file(WB_CFG_FILE, cfg)
 
 
 def wb_enabled_accounts(cfg):

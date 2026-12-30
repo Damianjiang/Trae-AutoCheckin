@@ -30,6 +30,7 @@ for _p in (HERE,):
 
 import trae_checkin as CK       # P-256 曲线常数与点运算（纯标准库）
 import trae_sms_login as SL     # 已验证的 PKCE / 授权 URL / 兑换链 / 回调解析
+import secure_store
 
 
 def _log(log, text, level='dim'):
@@ -108,22 +109,14 @@ def verify_signature(pub_pem, data, signature_b64):
 # 设备身份（持久化）
 def _read_devices():
     try:
-        with open(DEVICE_FILE, 'r', encoding='utf-8') as fh:
-            data = json.load(fh)
+        data = secure_store.load_encrypted_json(DEVICE_FILE, {})
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
 def _write_devices(data):
-    tmp = DEVICE_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, DEVICE_FILE)
-    try:
-        os.chmod(DEVICE_FILE, 0o600)
-    except Exception:
-        pass
+    secure_store.save_encrypted_json(DEVICE_FILE, data)
 
 
 def gen_device():

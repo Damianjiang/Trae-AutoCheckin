@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f5f7">
+  <title>WorkTrae</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="boot" class="boot-screen">
+    <div class="boot-mark">
+      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+    </div>
+    <div class="spinner"></div>
+  </div>
+
+  <div id="auth-view" class="auth-view" hidden></div>
+
+  <div id="app-view" class="app-shell" hidden>
+    <aside class="sidebar" id="sidebar"></aside>
+    <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn menu-btn" id="menu-btn" type="button" aria-label="打开导航"></button>
+          <div class="topbar-titles">
+            <h1 id="page-title">概览</h1>
+            <p id="page-subtitle"></p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="btn secondary sm appearance-btn" id="appearance-btn" type="button" title="外观设置（主题 / 强调色 / 亮度）"></button>
+          <div class="topbar-actions" id="topbar-actions"></div>
+        </div>
+      </header>
+      <div class="content" id="page-content"></div>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="/icons.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

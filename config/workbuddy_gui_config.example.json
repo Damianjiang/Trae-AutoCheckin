@@ -74,7 +74,13 @@
     "enabled": true,
     "host": "127.0.0.1",
     "port": 8791,
-    "token": ""
+    "token": "",
+    "password": ""
+  },
+  "webui": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 8792
   },
   "ui": {
     "theme": "light",

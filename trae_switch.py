@@ -15,6 +15,7 @@ if HERE not in sys.path:
 
 import trae_km as KM
 import trae_autologin as AL          # child_env / _ps / _pid_alive / find_clients
+import secure_store
 
 KEY_AUTH = 'iCubeAuthInfo://icube.cloudide'
 KEY_TAG = 'iCubeAuthInfo://usertag'
@@ -588,8 +589,7 @@ def _load_panel_accounts():
         cfg_path = os.path.join(HERE, 'config', 'trae_gui_config.json')
         if not os.path.isfile(cfg_path):
             cfg_path = os.path.join(HERE, 'trae_gui_config.json')
-        with open(cfg_path, 'r', encoding='utf-8') as fh:
-            cfg = json.load(fh)
+        cfg = secure_store.load_config_file(cfg_path, {})
         return [a for a in (cfg.get('accounts') or []) if isinstance(a, dict)]
     except Exception:
         return []

@@ -52,6 +52,11 @@ TRAE_DEVICE_ID           设备号（16 位，与上面三个配套）
 
 import base64, datetime, hashlib, json, os, platform, sys, time, urllib.request, urllib.error
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import secure_store
+
 
 # ══════════════════ TRAE_CONFIG 统一适配层 ══════════════════
 # 配置生成器产出的 TRAE_CONFIG（JSON）在此统一翻译成旧环境变量，其余代码零改动：
@@ -209,8 +214,7 @@ def _cache_path():
 
 def load_cache():
     try:
-        with open(_cache_path(), 'r', encoding='utf-8') as f:
-            return json.load(f)
+        return secure_store.load_encrypted_json(_cache_path(), {})
     except Exception:
         return {}
 
@@ -221,10 +225,7 @@ def save_cache(cache):
         d = os.path.dirname(path)
         if d and not os.path.isdir(d):
             os.makedirs(d, exist_ok=True)
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(cache, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        secure_store.save_encrypted_json(path, cache)
     except Exception as e:
         print('⚠️  [缓存] 写入失败:', e)
 

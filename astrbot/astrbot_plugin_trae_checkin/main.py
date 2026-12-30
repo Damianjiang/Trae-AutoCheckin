@@ -1,7 +1,12 @@
-"""Trae / WorkBuddy 自动签到助手（AstrBot 插件）。
+"""WorkTrae 自动签到助手（AstrBot 插件）。
 
-通过签到面板的本地 HTTP 接口（trae_api.py，默认 127.0.0.1:8791）远程查询状态、
+通过签到面板的 HTTP 接口（trae_api.py，默认 127.0.0.1:8791）远程查询状态、
 触发签到、读取日志与账号，并把每轮签到结果通报到已订阅的会话。
+
+通讯方式：
+  • 明文：填写面板地址（api_host / api_port）、接口令牌（api_token）
+  • 加密：填写通讯密码（api_password）后，自动改用 /api/secure 的
+    AES-256-GCM 加密通道（带时间戳与随机数防重放），与面板设置里的通讯密码一致即可
 
 插件按 AstrBot v4 规范编写：继承 ``Star`` 自动注册，``@filter.command_group``
 声明 ``/trae`` 与 ``/wb``（别名 ``/workbuddy``）两个指令组，子指令用别名与类型
@@ -18,6 +23,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -28,8 +34,24 @@ try:  # AstrBot v4 公共导出；老版本回退到内部模块
 except ImportError:  # pragma: no cover
     from astrbot.core.message.message_event_result import MessageChain
 
+try:
+    from . import secure as SECURE
+except Exception:  # noqa: BLE001
+    try:
+        import secure as SECURE  # type: ignore
+    except Exception:  # noqa: BLE001
+        try:
+            import importlib.util as _ilu
+            _spec = _ilu.spec_from_file_location(
+                "worktrae_plugin_secure",
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "secure.py"))
+            SECURE = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(SECURE)
+        except Exception:  # noqa: BLE001
+            SECURE = None
+
 PLUGIN_NAME = "astrbot_plugin_trae_checkin"
-PLUGIN_VERSION = "1.5.1"
+PLUGIN_VERSION = "1.6.3"
 BJ_TZ = timezone(timedelta(hours=8))
 VENDOR_NAMES = {"trae": "Trae", "workbuddy": "WorkBuddy"}
 
@@ -37,7 +59,7 @@ VENDOR_NAMES = {"trae": "Trae", "workbuddy": "WorkBuddy"}
 def _help_text(vendor: str = "trae") -> str:
     cmd = "wb" if vendor == "workbuddy" else "trae"
     other = "trae" if vendor == "workbuddy" else "wb"
-    title = "🧭 WorkBuddy 自动签到助手" if vendor == "workbuddy" else "🌿 Trae 自动签到助手"
+    title = "🧭 WorkTrae · WorkBuddy 自动签到助手" if vendor == "workbuddy" else "🌿 WorkTrae · Trae 自动签到助手"
     return "\n".join([
         title,
         "",
@@ -125,12 +147,44 @@ class TraeCheckinPlugin(Star):
         return default if value is None else value
 
     @property
+    def api_host(self) -> str:
+        return str(self._cfg("api_host", "127.0.0.1") or "127.0.0.1").strip()
+
+    @property
+    def api_port(self) -> int:
+        try:
+            return int(self._cfg("api_port", 8791) or 8791)
+        except (TypeError, ValueError):
+            return 8791
+
+    @property
     def api_base(self) -> str:
-        return str(self._cfg("api_base", "http://127.0.0.1:8791")).rstrip("/")
+        cfg = self.config if isinstance(self.config, dict) else {}
+        try:
+            has_new = ("api_host" in cfg) or ("api_port" in cfg)
+        except TypeError:
+            has_new = False
+        if has_new:
+            host, port = self.api_host, self.api_port
+        else:
+            # 兼容旧版配置：只填了 api_base 时从 URL 里拆出地址与端口
+            raw = str(self._cfg("api_base", "") or "").strip()
+            host, port = "127.0.0.1", 8791
+            if raw:
+                parsed = urlparse(raw if "://" in raw else "http://" + raw)
+                host = parsed.hostname or host
+                port = parsed.port or port
+        if ":" in host and not host.startswith("["):
+            host = "[%s]" % host
+        return "http://%s:%d" % (host, int(port))
 
     @property
     def api_token(self) -> str:
         return str(self._cfg("api_token", "") or "")
+
+    @property
+    def api_password(self) -> str:
+        return str(self._cfg("api_password", "") or "")
 
     @property
     def targets(self) -> list[str]:
@@ -172,6 +226,8 @@ class TraeCheckinPlugin(Star):
     # ---------- 面板接口 ----------
     def _request(self, path: str, method: str = "GET", payload: dict | None = None,
                  timeout: int = 6) -> dict:
+        if self.api_password:
+            return self._secure_request(path, method, payload, timeout)
         url = self.api_base + path
         data = None
         if payload is not None:
@@ -181,16 +237,55 @@ class TraeCheckinPlugin(Star):
         if data is not None:
             req.add_header("Content-Type", "application/json")
         if self.api_token:
+            req.add_header("X-WorkTrae-Token", self.api_token)
             req.add_header("X-Trae-Token", self.api_token)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                raise ApiError("面板拒绝了请求（接口令牌不一致，或面板已开启通讯密码需要填写）") from exc
             raise ApiError("面板返回 HTTP %s" % exc.code) from exc
         except urllib.error.URLError as exc:
             raise ApiError("连不上面板 %s（%s）" % (self.api_base, exc.reason)) from exc
         except Exception as exc:  # noqa: BLE001
             raise ApiError(str(exc)) from exc
+
+    def _secure_request(self, path: str, method: str = "GET", payload: dict | None = None,
+                        timeout: int = 6) -> dict:
+        if SECURE is None:
+            raise ApiError("插件缺少 secure.py，无法使用加密通讯")
+        try:
+            envelope = SECURE.make_envelope(self.api_password, method, path,
+                                            payload or {}, self.api_token)
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError("构造加密请求失败：%s" % exc) from exc
+        data = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(self.api_base + "/api/secure", data=data, method="POST")
+        req.add_header("Accept", "application/json")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                outer = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                raise ApiError("面板拒绝了加密请求（通讯密码不一致，或失败次数过多被暂时拦截）") from exc
+            raise ApiError("面板返回 HTTP %s" % exc.code) from exc
+        except urllib.error.URLError as exc:
+            raise ApiError("连不上面板 %s（%s）" % (self.api_base, exc.reason)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError(str(exc)) from exc
+        try:
+            inner = SECURE.open_envelope(self.api_password, outer)
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError("响应解密失败（通讯密码不一致或响应被篡改）") from exc
+        status = int(inner.get("status") or 200)
+        result = inner.get("data") if isinstance(inner.get("data"), dict) else {}
+        if status == 403 and result.get("error") == "forbidden":
+            raise ApiError("面板拒绝了请求：接口令牌不一致")
+        if status >= 400 and not result.get("error"):
+            raise ApiError("面板返回 HTTP %s" % status)
+        return result
 
     async def _api(self, path: str, method: str = "GET", payload: dict | None = None) -> dict:
         return await asyncio.to_thread(self._request, path, method, payload)
@@ -198,8 +293,9 @@ class TraeCheckinPlugin(Star):
     # ---------- 生命周期 ----------
     async def initialize(self) -> None:
         self._task = asyncio.create_task(self._poll_loop())
-        logger.info("Trae / WorkBuddy 签到助手已加载，面板 %s，通报会话 %d 个",
-                    self.api_base, len(self.targets))
+        logger.info("WorkTrae 签到助手已加载，面板 %s（%s），通报会话 %d 个",
+                    self.api_base, "加密通讯" if self.api_password else "明文通讯",
+                    len(self.targets))
 
     async def terminate(self) -> None:
         if self._task and not self._task.done():
@@ -618,8 +714,9 @@ class TraeCheckinPlugin(Star):
         except ApiError as exc:
             return "❌ %s" % exc
         cost = int((time.perf_counter() - start) * 1000)
-        return ("✅ 面板在线，接口 v%s，往返 %d ms\n地址：%s"
-                % (result.get("api") or "?", cost, self.api_base))
+        mode = "加密通讯（AES-256-GCM）" if self.api_password else "明文通讯"
+        return ("✅ 面板在线，接口 v%s，往返 %d ms，%s\n地址：%s"
+                % (result.get("api") or "?", cost, mode, self.api_base))
 
     async def _do_reload(self, event: AstrMessageEvent, vendor: str) -> str:
         denied = self._guard(event, vendor)
@@ -660,8 +757,9 @@ class TraeCheckinPlugin(Star):
             panel = "在线（接口 v%s）" % (result.get("api") or "?")
         except ApiError:
             pass
-        return ("插件 %s\n面板 %s\n地址 %s\n订阅 %d 个会话"
-                % (PLUGIN_VERSION, panel, self.api_base, len(self.targets)))
+        mode = "已开启（AES-256-GCM）" if self.api_password else "未开启（明文）"
+        return ("WorkTrae 插件 %s\n面板 %s\n地址 %s\n加密通讯 %s\n订阅 %d 个会话"
+                % (PLUGIN_VERSION, panel, self.api_base, mode, len(self.targets)))
 
     # ---------- 指令组：/trae ----------
     @filter.command_group("trae")

@@ -43,7 +43,6 @@ trae_gui_config.json
 /data/
 /data/backups/
 logs/
-.screenshots/
 
 # ---- 杂项 ----
 *.log
@@ -53,7 +52,6 @@ logs/
 *.tmp
 .DS_Store
 .trae_daemon.lock
-.workbuddy/
 
 # ---- 插件运行时数据（事件游标等），不入库 ----
 astrbot/**/data/

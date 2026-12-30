@@ -1,17 +1,31 @@
 {
-  "api_base": {
-    "description": "签到面板接口地址",
+  "api_host": {
+    "description": "WorkTrae 面板地址",
     "type": "string",
-    "default": "http://127.0.0.1:8791",
+    "default": "127.0.0.1",
     "obvious_hint": true,
-    "hint": "面板启动时会打印实际地址。AstrBot 和面板不在同一台机器时改成 http://面板IP:8791，并在面板配置的 api 段把 host 改成 0.0.0.0。"
+    "hint": "面板所在机器的 IP 或域名。AstrBot 和面板不在同一台机器时填面板 IP，并在面板设置的「WebUI 与接口」里把监听地址改成 0.0.0.0。"
+  },
+  "api_port": {
+    "description": "面板接口端口",
+    "type": "int",
+    "default": 8791,
+    "obvious_hint": true,
+    "hint": "与面板设置「WebUI 与接口 → 机器人接口 → 端口」保持一致（默认 8791）。"
   },
   "api_token": {
     "description": "接口令牌",
     "type": "string",
     "default": "",
     "secret": true,
-    "hint": "留空表示只允许本机访问。跨机访问请在面板 config/trae_gui_config.json 的 api.token 里设一个值，这里填同一个。"
+    "hint": "留空表示只允许本机访问。跨机访问时在面板「WebUI 与接口 → 接口令牌」设一个值，这里填同一个。"
+  },
+  "api_password": {
+    "description": "通讯密码（加密通讯）",
+    "type": "string",
+    "default": "",
+    "secret": true,
+    "hint": "填写后所有请求改用 AES-256-GCM 加密通道并防重放；与面板「WebUI 与接口 → 通讯密码」保持一致（至少 8 位）。留空则使用明文通讯。"
   },
   "poll_interval": {
     "description": "事件轮询间隔（秒）",

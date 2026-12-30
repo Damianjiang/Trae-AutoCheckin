@@ -20,6 +20,7 @@ import time
 import urllib.request
 
 import paths
+import secure_store
 import workbuddy_client as wb
 
 RESULT_PREFIX = '@@RESULT@@'
@@ -58,8 +59,7 @@ def load_accounts():
         path = paths.workbuddy_config_file()
         if os.path.isfile(path):
             try:
-                with open(path, 'r', encoding='utf-8') as fh:
-                    cfg = json.load(fh)
+                cfg = secure_store.load_config_file(path, {})
             except Exception as exc:
                 print('⚠️ 读取 %s 失败：%s' % (path, exc), file=sys.stderr)
     accounts = [dict(a) for a in (cfg.get('accounts') or []) if isinstance(a, dict)]
@@ -367,7 +367,7 @@ def push_text(text, title):
     try:
         cfg_path = paths.workbuddy_config_file()
         if os.path.isfile(cfg_path):
-            cfg = json.load(open(cfg_path, 'r', encoding='utf-8'))
+            cfg = secure_store.load_config_file(cfg_path, {})
     except Exception:
         cfg = {}
     push = cfg.get('push') if isinstance(cfg.get('push'), dict) else {}

@@ -1,4 +1,4 @@
-' Trae AutoCheckin GUI launcher. Double-click to open the panel.
+' WorkTrae GUI launcher. Double-click to open the panel.
 '
 ' Flow:
 '   1. Locate python.exe / py.exe.
@@ -16,14 +16,14 @@ sh.CurrentDirectory = here
 
 guiPath = fso.BuildPath(here, "trae_gui.py")
 If Not fso.FileExists(guiPath) Then
-  MsgBox "Missing trae_gui.py. Put it next to this launcher:" & vbCrLf & vbCrLf & here, 48, "Trae AutoCheckin"
+  MsgBox "Missing trae_gui.py. Put it next to this launcher:" & vbCrLf & vbCrLf & here, 48, "WorkTrae"
   WScript.Quit 1
 End If
 
 If Not FindPython(pyExe, pyArgs) Then
   MsgBox "Python was not found." & vbCrLf & vbCrLf & _
          "Install Python 3.8+ and enable 'Add Python to PATH'," & vbCrLf & _
-         "then double-click this launcher again.", 48, "Trae AutoCheckin"
+         "then double-click this launcher again.", 48, "WorkTrae"
   WScript.Quit 1
 End If
 

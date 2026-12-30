@@ -27,6 +27,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import paths
+import secure_store
 from wb_crypto import AESGCM
 
 BJ_TZ = timezone(timedelta(hours=8))
@@ -1336,7 +1337,7 @@ def _cache_file():
 
 def load_cache():
     try:
-        data = _read_json_file(_cache_file())
+        data = secure_store.load_encrypted_json(_cache_file(), {})
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -1344,12 +1345,7 @@ def load_cache():
 
 def save_cache(cache):
     try:
-        target = _cache_file()
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        tmp = target + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            json.dump(cache, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, target)
+        secure_store.save_encrypted_json(_cache_file(), cache)
         return True
     except Exception:
         return False

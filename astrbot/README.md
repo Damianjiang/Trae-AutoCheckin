@@ -1,9 +1,9 @@
-# AstrBot 插件：Trae / WorkBuddy 自动签到助手
+# AstrBot 插件：WorkTrae 自动签到助手
 
 面板开一个本地 HTTP 接口（`trae_api.py`，默认 `127.0.0.1:8791`），插件通过它远程签到、读状态日志，并在每轮结束后把结果推到群或私聊。
 
 ```
-签到面板（托盘常驻） ── HTTP :8791 ──> AstrBot 插件 ──> QQ 群 / 私聊
+签到面板（托盘常驻） ── HTTP :8791（可加密通讯） ──> AstrBot 插件 ──> QQ 群 / 私聊
 ```
 
 插件按 **AstrBot v4** 规范编写（`Star` 自动注册、`@filter.command_group` 指令组、`_conf_schema.json` 配置表单、`StarTools.get_data_dir()` 数据目录、`context.reload_star()` 重载），要求 `astrbot_version: ">=4.16,<5"`。
@@ -57,21 +57,24 @@ Copy-Item -Recurse .\astrbot\astrbot_plugin_trae_checkin "$env:USERPROFILE\.astr
 
 插件配置在 AstrBot WebUI 里改，常用项：
 
-- `api_base`：面板地址，默认 `http://127.0.0.1:8791`
-- `api_token`：面板设了 token 才需要填
+- `api_host`：WorkTrae 面板地址，默认 `127.0.0.1`
+- `api_port`：面板接口端口，默认 `8791`
+- `api_token`：接口令牌，面板设了才需要填
+- `api_password`：通讯密码（至少 8 位），填写后所有请求改用 AES-256-GCM 加密通道并防重放；留空则明文通讯
 - `notify_targets`：`/trae sub` 自动写入，一般不手填
 - `checkin_anyone`：关掉后只有管理员能 `/trae qd` / `/wb qd`
 
-面板侧配置在 `config/trae_gui_config.json`（面板会把 `api` 段同步到 `config/workbuddy_gui_config.json`）：
+面板侧在「设置 → WebUI 与接口 → 机器人接口」里配置，与插件一一对应（配置保存在 `config/trae_gui_config.json` 的 `api` 段，并同步到 `config/workbuddy_gui_config.json`）：
 
 ```json
-"api": {"enabled": true, "host": "127.0.0.1", "port": 8791, "token": ""}
+"api": {"enabled": true, "host": "127.0.0.1", "port": 8791, "token": "", "password": ""}
 ```
 
-`token` 留空只接受本机请求；跨机就把 `host` 改 `0.0.0.0` 并设一个随机 token，插件里填同一个。
+`token` 留空只接受本机请求；跨机就把 `host` 改 `0.0.0.0` 并设一个随机 token，插件里填同一个。再设一个相同的 `password`（通讯密码）即开启加密通讯：请求体为 `POST /api/secure`，内含 AES-256-GCM 密文、时间戳与一次性随机数，面板会拒绝明文请求与重放请求。
 
 ## 接口
 
 `GET /api/ping｜status｜accounts?vendor=trae|workbuddy｜logs?limit=N｜events?since=N`，`POST /api/checkin｜schedule`；`POST /api/checkin` 可带 `{"vendor":"trae"|"workbuddy","reason":"..."}`。
+开启通讯密码后，以上接口只能通过 `POST /api/secure` 加密信封访问（明文接口返回 403）；信封协议见 `secure.py`。
 `/api/status` 同时返回 `vendors.trae` 与 `vendors.workbuddy` 两份进度；顶层字段保持与当前选中平台一致，兼容旧版插件。
 事件流落盘 `logs/api_events.jsonl`，按自增 id 增量取，插件重启不会重复推送；`run_done` / `run_error` 事件带 `vendor`、`label` 和每个账号的 `status / regionLabel / creditsBefore / creditsAfter / creditsDelta / gained`。

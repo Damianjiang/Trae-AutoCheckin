@@ -267,6 +267,8 @@ except Exception:
     STATE_FILE = os.path.join(HERE, '.trae_checkin_state.json')
     TOKEN_CACHE_FILE = os.path.join(HERE, '.trae_token_cache.json')
 
+import secure_store as _secure_store
+
 
 # ══════════════════ tc 解密（仅读桌面端凭据时用得到） ══════════════════
 SALT_A = bytes([82, 9, 106, 213, 48, 54, 165, 56, 191, 64, 163, 158, 129, 243, 215, 251,
@@ -414,8 +416,7 @@ def _cache_path():
 
 def load_cache():
     try:
-        with open(_cache_path(), 'r', encoding='utf-8') as fh:
-            d = json.load(fh)
+        d = _secure_store.load_encrypted_json(_cache_path(), {})
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
@@ -427,10 +428,7 @@ def save_cache(cache):
         d = os.path.dirname(path)
         if d and not os.path.isdir(d):
             os.makedirs(d, exist_ok=True)
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            json.dump(cache, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        _secure_store.save_encrypted_json(path, cache)
     except Exception as e:
         print('⚠️  [缓存] 写入失败:', e)
 

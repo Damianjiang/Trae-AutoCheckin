@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Trae 自动签到 · 桌面面板（零依赖 tkinter）
+"""WorkTrae · Trae / WorkBuddy 自动签到桌面面板（零依赖 tkinter / ttk）
 
-给不想碰环境变量和命令行的用户使用：
-  • 「账号列表」：一键读取本机 Trae / TRAE SOLO 登录态，也可手动增删改多个账号
-  • 「设置」：每天定时签到（默认 00:02）、失败自动补签、推送、设备密钥
+给不想碰环境变量和命令行的用户使用（原生 ttk 控件，无自绘装饰）：
+  • 「账号」：一键读取本机 Trae / TRAE SOLO 登录态，也可手动增删改多个账号
+  • 「设置」：每天定时签到（默认 00:02）、失败自动补签、推送、设备密钥、机器人接口
+  • 「WebUI」：开启浏览器管理面板（多用户 / 权限 / IP 风控），并直接管理 WebUI 用户
   • 「运行日志」：实时显示签到过程，并落盘到 logs/ 便于排查
   • 支持浅色 / 深色主题切换
 
@@ -31,13 +32,25 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import paths
-from trae_ui import (
-    UI_FONT, MONO_FONT, THEMES, Icons,
-    RoundButton, Pill, ToggleSwitch, Card, ScrollFrame, FlowFrame, TabBar,
-    InputBox, AccountList, SegmentedControl, IconTile, DialogBase, PromptDialog,
-    ChoiceTile, LOGO_B64, style_ttk_scrollbars, draw_round_rect,
-)
+import secure_store
 
+UI_FONT = 'Microsoft YaHei UI' if os.name == 'nt' else 'TkDefaultFont'
+MONO_FONT = 'Consolas' if os.name == 'nt' else 'TkFixedFont'
+
+THEMES = {
+    'light': {
+        'bg': '#f0f0f0', 'fg': '#1f1f1f', 'panel': '#ffffff', 'border': '#c8c8c8',
+        'muted': '#666666', 'accent': '#0b57d0', 'sel': '#cce4f7',
+        'log_bg': '#ffffff', 'log_fg': '#1f1f1f', 'log_dim': '#666666',
+        'ok': '#1a7f37', 'err': '#cf222e', 'warn': '#9a6700',
+    },
+    'dark': {
+        'bg': '#2b2b2b', 'fg': '#f0f0f0', 'panel': '#333333', 'border': '#555555',
+        'muted': '#aaaaaa', 'accent': '#6ca0ff', 'sel': '#3d5a80',
+        'log_bg': '#1e1e1e', 'log_fg': '#e6e6e6', 'log_dim': '#9a9a9a',
+        'ok': '#4ec97a', 'err': '#ff6b6b', 'warn': '#e0b84a',
+    },
+}
 # ══════════════════════════════════════════════════════════════
 # 常量与路径
 # ══════════════════════════════════════════════════════════════
@@ -45,8 +58,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CHECKIN_SCRIPT = os.path.join(HERE, 'trae_checkin.py')
 WB_CHECKIN_SCRIPT = os.path.join(HERE, 'workbuddy_checkin.py')
 TOKEN_SCRIPT = os.path.join(HERE, 'trae_get_token.py')
-WEBLOGIN_SCRIPT = os.path.join(HERE, 'trae_weblogin.py')
-SWITCH_SCRIPT = os.path.join(HERE, 'trae_switch.py')
 CONFIG_DIR = paths.CONFIG_DIR
 CONFIG_FILE = paths.trae_config_file()
 WB_CONFIG_FILE = paths.workbuddy_config_file()
@@ -76,9 +87,13 @@ try:
     import workbuddy_client as WB
 except Exception:                                    # noqa: BLE001
     WB = None
+try:
+    import worktrae_webui as WEBUI
+except Exception:                                    # noqa: BLE001
+    WEBUI = None
 
-APP_TITLE = 'Trae · WorkBuddy 自动签到'
-APP_VERSION = 'v1.5.0'
+APP_TITLE = 'WorkTrae'
+APP_VERSION = 'v1.6.3'
 
 BJ_TZ = timezone(timedelta(hours=8))   # 与 trae_checkin.py 的北京时间保持一致
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -86,8 +101,6 @@ CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 # 默认签到时间：晚上 12:02（即次日 00:02，跨天第一个时间片，排队最少）
 DEFAULT_SIGN_TIME = '00:02'
 DEFAULT_SIGN_HHMM = (0, 2)
-# 小于这个宽度切紧凑布局：手机远程桌面常见 800~1024 像素宽
-COMPACT_WIDTH = 980
 
 CONFIG_DEFAULTS = {
     'version': 1,
@@ -97,7 +110,8 @@ CONFIG_DEFAULTS = {
     'push': {'qywxToken': '', 'plusplusToken': ''},
     'schedule': {'time': DEFAULT_SIGN_TIME, 'retryEnabled': True, 'retryIntervalMin': 60,
                  'retryMax': 6, 'retryDeadline': '23:30', 'catchUp': True},
-    'api': {'enabled': True, 'host': '127.0.0.1', 'port': 8791, 'token': ''},
+    'api': {'enabled': True, 'host': '127.0.0.1', 'port': 8791, 'token': '', 'password': ''},
+    'webui': {'enabled': False, 'host': '127.0.0.1', 'port': 8792},
     'ui': {'theme': 'light', 'vendor': 'trae'},
     'lastAutoDate': '',
 }
@@ -108,7 +122,8 @@ WORKBUDDY_CONFIG_DEFAULTS = {
     'push': {'qywxToken': '', 'plusplusToken': ''},
     'schedule': {'time': DEFAULT_SIGN_TIME, 'retryEnabled': True, 'retryIntervalMin': 60,
                  'retryMax': 6, 'retryDeadline': '23:30', 'catchUp': True},
-    'api': {'enabled': True, 'host': '127.0.0.1', 'port': 8791, 'token': ''},
+    'api': {'enabled': True, 'host': '127.0.0.1', 'port': 8791, 'token': '', 'password': ''},
+    'webui': {'enabled': False, 'host': '127.0.0.1', 'port': 8792},
     'ui': {'theme': 'light', 'vendor': 'trae'},
     'lastAutoDate': '',
 }
@@ -156,13 +171,6 @@ def read_json(path, default=None):
             return json.load(f)
     except Exception:
         return default
-
-
-def write_json_atomic(path, data):
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
 
 
 def mask_token(value):
@@ -271,7 +279,7 @@ def set_startup_enabled(enabled):
         script = (
             "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(%s);"
             "$s.TargetPath=%s;$s.Arguments=%s;$s.WorkingDirectory=%s;"
-            "$s.Description='Trae 自动签到面板';$s.Save()"
+            "$s.Description='WorkTrae 自动签到面板';$s.Save()"
         ) % (_ps_quote(STARTUP_LNK), _ps_quote(wscript),
              _ps_quote('"%s"' % VBS_LAUNCHER), _ps_quote(HERE))
         p = subprocess.run(
@@ -488,8 +496,107 @@ def acquire_single_instance():
         return True
 
 # ══════════════════════════════════════════════════════════════
-# 账号编辑对话框
+# 简单原生弹窗（ttk）
 # ══════════════════════════════════════════════════════════════
+class EntryBox:
+    """给 ttk.Entry 包一层 .entry 属性，兼容旧代码里的 box.entry.configure(...)。"""
+
+    def __init__(self, parent, variable, width=34, show=''):
+        self.entry = ttk.Entry(parent, textvariable=variable, width=width, show=show)
+
+    def pack(self, **kw):
+        self.entry.pack(**kw)
+        return self
+
+    def grid(self, **kw):
+        self.entry.grid(**kw)
+        return self
+
+
+class DialogBase(tk.Toplevel):
+    def __init__(self, master, title):
+        super().__init__(master)
+        self.app = master
+        self.result = None
+        self.title(title)
+        self.resizable(False, False)
+        self.transient(master)
+        self.container = ttk.Frame(self, padding=14)
+        self.container.pack(fill='both', expand=True)
+
+    def build_header(self, title, subtitle='', icon=None):
+        ttk.Label(self.container, text=title, font=(UI_FONT, 11, 'bold')).pack(anchor='w')
+        if subtitle:
+            ttk.Label(self.container, text=subtitle, wraplength=620,
+                      justify='left').pack(anchor='w', pady=(4, 0))
+
+    def build_footer(self, buttons, top_pad=12):
+        bar = ttk.Frame(self.container)
+        bar.pack(fill='x', pady=(top_pad, 0))
+        for item in reversed(buttons):
+            text, command = item[0], item[1]
+            ttk.Button(bar, text=text, command=command, width=10).pack(side='right', padx=(6, 0))
+        return bar
+
+    def add_form_row(self, parent, label, variable, hint='', show='', width=34, row=0):
+        holder = ttk.Frame(parent)
+        holder.pack(fill='x', pady=(6, 0))
+        ttk.Label(holder, text=label).pack(anchor='w')
+        box = EntryBox(holder, variable, width=width, show=show)
+        box.pack(fill='x', pady=(2, 0))
+        if hint:
+            ttk.Label(holder, text=hint, style='Muted.TLabel').pack(anchor='w')
+        return box
+
+    def finish(self, master, focus_widget=None, modal=True):
+        self.update_idletasks()
+        w = self.winfo_reqwidth()
+        h = self.winfo_reqheight()
+        x = master.winfo_rootx() + max(0, (master.winfo_width() - w) // 2)
+        y = master.winfo_rooty() + max(0, (master.winfo_height() - h) // 3)
+        self.geometry('+%d+%d' % (x, y))
+        if modal:
+            self.grab_set()
+        if focus_widget is not None:
+            try:
+                focus_widget.focus_set()
+            except Exception:
+                pass
+
+
+class PromptDialog(DialogBase):
+    def __init__(self, master, title, prompt, initial='', hint='', ok_text='确定'):
+        super().__init__(master, title)
+        self.build_header(title, prompt)
+        body = ttk.Frame(self.container)
+        body.pack(fill='x', pady=(12, 0))
+        self.var = tk.StringVar(value=str(initial or ''))
+        self.box = EntryBox(body, self.var, width=42)
+        self.box.pack(fill='x')
+        if hint:
+            ttk.Label(body, text=hint, style='Muted.TLabel', wraplength=460,
+                      justify='left').pack(anchor='w', pady=(4, 0))
+        self.build_footer([('取消', self._cancel), (ok_text, self._ok)])
+        self.bind('<Return>', lambda e: self._ok())
+        self.bind('<Escape>', lambda e: self._cancel())
+        self.protocol('WM_DELETE_WINDOW', self._cancel)
+        self.finish(master, self.box.entry)
+        self.wait_window(self)
+
+    def _ok(self):
+        self.result = self.var.get().strip()
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    @classmethod
+    def ask(cls, master, title, prompt, initial='', hint='', ok_text='确定'):
+        dlg = cls(master, title, prompt, initial, hint, ok_text)
+        return dlg.result
+
+
 class AccountDialog(DialogBase):
     fields = (
         ('name', '备注名称', ''),
@@ -503,13 +610,11 @@ class AccountDialog(DialogBase):
         super().__init__(master, '编辑账号' if account else '添加账号')
         self._raw = dict(account or {})
         self._default_name = default_name
-        t = self.t
         self.build_header(
             '编辑 Trae 账号' if account else '添加 Trae 账号',
-            '小号只填 refreshToken 即可。不知道去哪拿？先登录 Trae 客户端，再点面板上的「读取本机账号」。',
-            icon=Icons.PERSON)
-        form = tk.Frame(self.container, bg=t['bg'])
-        form.pack(fill='x', pady=(14, 0))
+            '小号只填 refreshToken 即可。不知道去哪拿？先登录 Trae 客户端，再点面板上的「读取本机账号」。')
+        form = ttk.Frame(self.container)
+        form.pack(fill='x', pady=(10, 0))
         self.vars = {}
         self.boxes = {}
         for row, (key, label, hint) in enumerate(self.fields):
@@ -518,50 +623,44 @@ class AccountDialog(DialogBase):
             else:
                 value = str(self._raw.get(key) or '')
             var = tk.StringVar(value=value)
-            show = '•' if key in ('refreshToken', 'accessToken') else ''
+            show = '*' if key in ('refreshToken', 'accessToken') else ''
             self.vars[key] = var
             self.boxes[key] = self.add_form_row(form, label, var, hint, show=show,
                                                 width=34, row=row)
 
-        show_row = tk.Frame(self.container, bg=t['bg'])
-        show_row.pack(fill='x', pady=(12, 0))
+        show_row = ttk.Frame(self.container)
+        show_row.pack(fill='x', pady=(8, 0))
         self.var_show = tk.BooleanVar(value=False)
-        ToggleSwitch(show_row, self.app, self.var_show, command=self._toggle_show,
-                     bg_key='bg').pack(side='left')
-        tk.Label(show_row, text='显示凭据', bg=t['bg'], fg=t['text_muted'],
-                 font=(UI_FONT, 9)).pack(side='left', padx=(8, 0))
+        ttk.Checkbutton(show_row, text='显示凭据', variable=self.var_show,
+                        command=self._toggle_show).pack(side='left')
 
-        bind = tk.Frame(self.container, bg=t['bg'])
-        bind.pack(fill='x', pady=(12, 0))
-        tk.Label(bind, text='绑定客户端', bg=t['bg'], fg=t['text'],
-                 font=(UI_FONT, 9)).pack(side='left')
+        bind = ttk.Frame(self.container)
+        bind.pack(fill='x', pady=(8, 0))
+        ttk.Label(bind, text='绑定客户端').pack(side='left')
         clients = ['自动'] + (SWITCH.known_clients() if SWITCH else [])
         self.var_client = tk.StringVar(value=str(self._raw.get('client') or '自动'))
         ttk.Combobox(bind, textvariable=self.var_client, values=clients, width=15,
-                     state='readonly', font=(UI_FONT, 9)).pack(side='left', padx=(10, 10))
-        RoundButton(bind, self.app, '读取该号设备密钥', self._read_local_keys,
-                    kind='secondary', icon=Icons.KEY, height=32, padx=12,
-                    bg_key='bg').pack(side='left')
+                     state='readonly').pack(side='left', padx=(6, 6))
+        ttk.Button(bind, text='读取该号设备密钥', command=self._read_local_keys).pack(side='left')
         self.var_bind_hint = tk.StringVar(
             value='已带密钥' if self._raw.get('deviceKeyPem') else '缺密钥，可点左侧按钮补齐')
-        tk.Label(bind, textvariable=self.var_bind_hint, bg=t['bg'], fg=t['text_muted'],
-                 font=(UI_FONT, 8)).pack(side='left', padx=(10, 0))
+        ttk.Label(bind, textvariable=self.var_bind_hint,
+                  style='Muted.TLabel').pack(side='left', padx=(8, 0))
 
-        tk.Label(self.container,
-                 text='提示：同一台电脑上的真实设备号一天只能签一个账号；'
-                      '多账号请分别登录各自客户端后「读取本机账号」。',
-                 bg=t['bg'], fg=t['text_muted'], font=(UI_FONT, 8),
-                 wraplength=600, justify='left', anchor='w').pack(fill='x', pady=(12, 0))
+        ttk.Label(self.container,
+                  text='提示：同一台电脑上的真实设备号一天只能签一个账号；'
+                       '多账号请分别登录各自客户端后「读取本机账号」。',
+                  style='Muted.TLabel', wraplength=620,
+                  justify='left').pack(anchor='w', pady=(10, 0))
 
-        self.build_footer([('取消', self.destroy, 'secondary'),
-                           ('保存', self._on_ok, 'primary')])
+        self.build_footer([('取消', self.destroy), ('保存', self._on_ok)])
         self.bind('<Return>', lambda e: self._on_ok())
         self.bind('<Escape>', lambda e: self.destroy())
         self.finish(master, self.boxes['refreshToken'].entry)
         self.wait_window(self)
 
     def _toggle_show(self):
-        show = '' if self.var_show.get() else '•'
+        show = '' if self.var_show.get() else '*'
         for key in ('refreshToken', 'accessToken'):
             self.boxes[key].entry.configure(show=show)
 
@@ -634,9 +733,6 @@ class AccountDialog(DialogBase):
         self.destroy()
 
 
-# ══════════════════════════════════════════════════════════════
-# 添加账号：先选入口（手动 / 浏览器）
-# ══════════════════════════════════════════════════════════════
 class AddAccountDialog(DialogBase):
     """两个入口：手动填凭据，或直接打开浏览器授权登录后自动入库。"""
 
@@ -645,16 +741,12 @@ class AddAccountDialog(DialogBase):
         self.build_header(
             '选择添加方式',
             '从浏览器获取：打开官网授权页，用手机号 + 验证码登录，成功后自动入库。\n'
-            '手动填写：粘贴别处导出的 refreshToken。',
-            icon=Icons.ADD)
-        row = tk.Frame(self.container, bg=self.t['bg'])
-        row.pack(fill='x', pady=(18, 0))
-        ChoiceTile(row, self.app, '从浏览器获取', '官网授权 · 自动入库', Icons.GLOBE,
-                   lambda: self._pick('web'), kind='accent', badge='推荐',
-                   primary=True).pack(side='left', padx=(0, 10))
-        ChoiceTile(row, self.app, '手动填写', '粘贴 refreshToken', Icons.EDIT,
-                   lambda: self._pick('manual'), kind='purple').pack(side='left')
-        self.build_footer([('取消', self.destroy, 'secondary')])
+            '手动填写：粘贴别处导出的 refreshToken。')
+        row = ttk.Frame(self.container)
+        row.pack(fill='x', pady=(14, 0))
+        ttk.Button(row, text='从浏览器获取', command=lambda: self._pick('web')).pack(side='left')
+        ttk.Button(row, text='手动填写', command=lambda: self._pick('manual')).pack(side='left', padx=(8, 0))
+        self.build_footer([('取消', self.destroy)])
         self.bind('<Escape>', lambda e: self.destroy())
         self.finish(master)
         self.wait_window(self)
@@ -664,9 +756,6 @@ class AddAccountDialog(DialogBase):
         self.destroy()
 
 
-# ══════════════════════════════════════════════════════════════
-# WorkBuddy 添加 / 编辑账号
-# ══════════════════════════════════════════════════════════════
 class WorkBuddyAccountDialog(DialogBase):
     """WorkBuddy 账号手动编辑：支持国内版 / 国际版，可只填 accessToken 或 refreshToken。"""
 
@@ -676,64 +765,56 @@ class WorkBuddyAccountDialog(DialogBase):
     def __init__(self, master, account=None, default_name=''):
         super().__init__(master, '编辑 WorkBuddy 账号' if account else '添加 WorkBuddy 账号')
         self._raw = dict(account or {})
-        t = self.t
         self.build_header(
             '编辑 WorkBuddy 账号' if account else '添加 WorkBuddy 账号',
-            '请选择账号所属版本（国内版 / 国际版分别对应各自的客户端与登录态）；不知道 token 就先登录客户端，再点「读取本机账号」自动解密导入。',
-            icon=Icons.GLOBE)
-        form = tk.Frame(self.container, bg=t['bg'])
-        form.pack(fill='x', pady=(14, 0))
+            '请选择账号所属版本（国内版 / 国际版分别对应各自的客户端与登录态）；'
+            '不知道 token 就先登录客户端，再点「读取本机账号」自动解密导入。')
+        form = ttk.Frame(self.container)
+        form.pack(fill='x', pady=(10, 0))
         self.vars = {}
         self.boxes = {}
         self._form = form
 
-        def add_row(row, key, label, hint, value='', show=''):
+        def add_row(key, label, hint, value='', show=''):
             var = tk.StringVar(value=str(value or ''))
-            box = self.add_form_row(form, label, var, hint, show=show, width=34, row=row)
+            box = self.add_form_row(form, label, var, hint, show=show, width=34, row=0)
             self.vars[key] = var
             self.boxes[key] = box
 
-        add_row(0, 'name', '备注名称', '',
-                self._raw.get('name') or default_name)
-        add_row(1, 'uid', 'UID', '', self._raw.get('uid') or '')
-        add_row(2, 'uin', 'UIN', '', self._raw.get('uin') or '')
+        add_row('name', '备注名称', '', self._raw.get('name') or default_name)
+        add_row('uid', 'UID', '', self._raw.get('uid') or '')
+        add_row('uin', 'UIN', '', self._raw.get('uin') or '')
 
         region = self._raw.get('region')
         if region not in ('cn', 'global'):
             region = 'global' if 'ai' in str(self._raw.get('domain') or '').lower() else 'cn'
-        region_box = tk.Frame(form, bg=t['bg'])
-        region_box.pack(fill='x', pady=(8, 0))
-        tk.Label(region_box, text='版本', bg=t['bg'], fg=t['text_muted'],
-                 font=(UI_FONT, 8), anchor='w').pack(fill='x')
+        region_box = ttk.Frame(form)
+        region_box.pack(fill='x', pady=(6, 0))
+        ttk.Label(region_box, text='版本').pack(anchor='w')
         self.var_region = tk.StringVar(
             value=self.REGIONS[1][0] if region == 'global' else self.REGIONS[0][0])
         combo = ttk.Combobox(region_box, textvariable=self.var_region, state='readonly', width=30,
-                             values=[item[0] for item in self.REGIONS], font=(UI_FONT, 9))
-        combo.pack(anchor='w', pady=(4, 0))
+                             values=[item[0] for item in self.REGIONS])
+        combo.pack(anchor='w', pady=(2, 0))
         combo.bind('<<ComboboxSelected>>', self._on_region)
-        add_row(4, 'domain', '登录域', '',
+        add_row('domain', '登录域', '',
                 self._raw.get('domain') or ('www.workbuddy.ai' if region == 'global'
                                             else 'www.workbuddy.cn'))
-        add_row(5, 'accessToken', 'accessToken', '',
-                self._raw.get('accessToken') or '', '•')
-        add_row(6, 'refreshToken', 'refreshToken', '',
-                self._raw.get('refreshToken') or '', '•')
+        add_row('accessToken', 'accessToken', '', self._raw.get('accessToken') or '', '*')
+        add_row('refreshToken', 'refreshToken', '', self._raw.get('refreshToken') or '', '*')
 
-        show_row = tk.Frame(self.container, bg=t['bg'])
-        show_row.pack(fill='x', pady=(12, 0))
+        show_row = ttk.Frame(self.container)
+        show_row.pack(fill='x', pady=(8, 0))
         self.var_show = tk.BooleanVar(value=False)
-        ToggleSwitch(show_row, self.app, self.var_show, command=self._toggle_show,
-                     bg_key='bg').pack(side='left')
-        tk.Label(show_row, text='显示凭据', bg=t['bg'], fg=t['text_muted'],
-                 font=(UI_FONT, 9)).pack(side='left', padx=(8, 0))
+        ttk.Checkbutton(show_row, text='显示凭据', variable=self.var_show,
+                        command=self._toggle_show).pack(side='left')
 
-        tk.Label(self.container,
-                 text='提示：切换客户端账号会重启对应版本客户端，但不会动聊天记录。',
-                 bg=t['bg'], fg=t['text_muted'], font=(UI_FONT, 8),
-                 wraplength=560, justify='left', anchor='w').pack(fill='x', pady=(10, 0))
+        ttk.Label(self.container,
+                  text='提示：切换客户端账号会重启对应版本客户端，但不会动聊天记录。',
+                  style='Muted.TLabel', wraplength=560,
+                  justify='left').pack(anchor='w', pady=(8, 0))
 
-        self.build_footer([('取消', self.destroy, 'secondary'),
-                           ('保存', self._on_ok, 'primary')])
+        self.build_footer([('取消', self.destroy), ('保存', self._on_ok)])
         self.bind('<Return>', lambda e: self._on_ok())
         self.bind('<Escape>', lambda e: self.destroy())
         self.finish(master)
@@ -755,7 +836,7 @@ class WorkBuddyAccountDialog(DialogBase):
             self.vars['domain'].set(default)
 
     def _toggle_show(self):
-        show = '' if self.var_show.get() else '•'
+        show = '' if self.var_show.get() else '*'
         for key in ('accessToken', 'refreshToken'):
             self.boxes[key].entry.configure(show=show)
 
@@ -814,26 +895,21 @@ class WorkBuddyAddDialog(DialogBase):
         self.build_header(
             '选择添加方式',
             '读取本机账号：自动解密国内版 / 国际版客户端登录态（推荐）。\n'
-            '浏览器授权：不用开客户端；手动填写：粘贴别处导出的 token。',
-            icon=Icons.GLOBE)
-        grid = tk.Frame(self.container, bg=self.t['bg'])
-        grid.pack(fill='x', pady=(18, 0))
+            '浏览器授权：不用开客户端；手动填写：粘贴别处导出的 token。')
+        grid = ttk.Frame(self.container)
+        grid.pack(fill='x', pady=(12, 0))
         tiles = (
-            ('读取本机账号', '国内版 + 国际版', Icons.DOWNLOAD, 'local', 'accent', '推荐', True),
-            ('手动填写', '粘贴 accessToken', Icons.EDIT, 'manual', 'purple', '', False),
-            ('浏览器授权 · 国内版', 'www.workbuddy.cn', Icons.LINK, 'web_cn', 'ok', '', False),
-            ('浏览器授权 · 国际版', 'www.workbuddy.ai', Icons.LINK, 'web_global', 'info', '', False),
+            ('读取本机账号', 'local'),
+            ('手动填写', 'manual'),
+            ('浏览器授权 · 国内版', 'web_cn'),
+            ('浏览器授权 · 国际版', 'web_global'),
         )
-        for idx, (title, sub, icon, value, kind, badge, primary) in enumerate(tiles):
-            tile = ChoiceTile(grid, self.app, title, sub, icon,
-                              lambda v=value: self._pick(v), kind=kind,
-                              badge=badge, primary=primary)
-            tile.grid(row=idx // 2, column=idx % 2,
-                      padx=(0, 6) if idx % 2 == 0 else (6, 0),
-                      pady=(0, 12) if idx < 2 else (0, 0), sticky='nsew')
+        for idx, (text, value) in enumerate(tiles):
+            ttk.Button(grid, text=text, command=lambda v=value: self._pick(v)).grid(
+                row=idx // 2, column=idx % 2, sticky='we', padx=4, pady=4)
         grid.grid_columnconfigure(0, weight=1)
         grid.grid_columnconfigure(1, weight=1)
-        self.build_footer([('取消', self.destroy, 'secondary')])
+        self.build_footer([('取消', self.destroy)])
         self.bind('<Escape>', lambda e: self.destroy())
         self.finish(master)
         self.wait_window(self)
@@ -843,9 +919,6 @@ class WorkBuddyAddDialog(DialogBase):
         self.destroy()
 
 
-# ══════════════════════════════════════════════════════════════
-# 浏览器授权进度窗口
-# ══════════════════════════════════════════════════════════════
 class WebAuthDialog(DialogBase):
     """等浏览器授权时的进度窗：授权成功/失败/取消都会立刻关掉它。"""
 
@@ -855,71 +928,43 @@ class WebAuthDialog(DialogBase):
         self._on_reopen = on_reopen
         self._job = None
         self._start = time.time()
-        self._phase = 0
-        t = self.t
         if product == 'WorkBuddy':
             hint = ('已打开 WorkBuddy 授权页：按页面提示完成登录。\n'
                     '检测到授权完成后，本窗口会自动关闭并把账号加进列表。')
         else:
             hint = ('已打开 Trae 官网授权页：输入手机号 → 获取验证码 → 登录。\n'
                     '检测到授权完成后，本窗口会自动关闭并把账号加进列表。')
-        self.build_header('请在浏览器里完成登录', hint, icon=Icons.LINK)
-
-        self.bar = tk.Canvas(self.container, height=8, bg=t['bg'], highlightthickness=0, bd=0)
-        self.bar.pack(fill='x', pady=(18, 0))
-        self.bar.bind('<Configure>', lambda e: self._draw_bar())
+        self.build_header('请在浏览器里完成登录', hint)
 
         self.var_status = tk.StringVar(value='等待授权…')
-        self.lab_status = tk.Label(self.container, textvariable=self.var_status, bg=t['bg'],
-                                   fg=t['accent'], font=(UI_FONT, 10, 'bold'), anchor='w')
-        self.lab_status.pack(fill='x', pady=(12, 0))
+        self.lab_status = ttk.Label(self.container, textvariable=self.var_status,
+                                    font=(UI_FONT, 10, 'bold'))
+        self.lab_status.pack(anchor='w', pady=(14, 0))
 
         self.var_elapsed = tk.StringVar(value='已等待 0 秒')
-        tk.Label(self.container, textvariable=self.var_elapsed, bg=t['bg'], fg=t['text_muted'],
-                 font=(UI_FONT, 8), anchor='w').pack(fill='x', pady=(2, 0))
+        ttk.Label(self.container, textvariable=self.var_elapsed,
+                  style='Muted.TLabel').pack(anchor='w', pady=(2, 0))
 
-        bar = tk.Frame(self.container, bg=t['bg'])
-        bar.pack(fill='x', pady=(16, 0))
-        RoundButton(bar, self.app, '重新打开浏览器', self._reopen, kind='secondary',
-                    icon=Icons.LINK, height=34, padx=14, bg_key='bg').pack(side='left')
-        RoundButton(bar, self.app, '取消授权', self._cancel, kind='danger',
-                    icon=Icons.CANCEL, height=34, padx=14, bg_key='bg').pack(side='right')
+        bar = ttk.Frame(self.container)
+        bar.pack(fill='x', pady=(12, 0))
+        ttk.Button(bar, text='重新打开浏览器', command=self._reopen).pack(side='left')
+        ttk.Button(bar, text='取消授权', command=self._cancel).pack(side='right')
 
         self.protocol('WM_DELETE_WINDOW', self._cancel)
         self.finish(master, modal=False)
         self.lift()
         self._tick()
 
-    def _draw_bar(self):
-        try:
-            self.bar.delete('all')
-            w = max(self.bar.winfo_width(), 100)
-            h = 8
-            draw_round_rect(self.bar, 0, 0, w, h, 4, fill=self.t['bg_soft'],
-                            outline=self.t['bg_soft'])
-            seg = max(70, w // 4)
-            x = (self._phase * 7) % (w + seg) - seg
-            x1 = max(0, x)
-            x2 = min(w, x + seg)
-            if x2 > x1 + 4:
-                draw_round_rect(self.bar, x1, 0, x2, h, 4, fill=self.t['accent'],
-                                outline=self.t['accent'])
-        except tk.TclError:
-            pass
-
     def _tick(self):
         if not self.winfo_exists():
             return
-        self._phase += 1
         self.var_elapsed.set('已等待 %d 秒' % int(time.time() - self._start))
-        self._draw_bar()
-        self._job = self.after(80, self._tick)
+        self._job = self.after(200, self._tick)
 
     def set_status(self, text, level='accent'):
         if not self.winfo_exists():
             return
         self.var_status.set(text)
-        self.lab_status.configure(fg=self.t.get(level, self.t['accent']))
 
     def _reopen(self):
         if self._on_reopen:
@@ -947,6 +992,215 @@ class WebAuthDialog(DialogBase):
             self.destroy()
 
 
+class WebUserDialog(DialogBase):
+    """桌面面板里添加 / 编辑 WebUI 用户。"""
+
+    ROLES = (('管理员', 'admin'), ('操作员', 'operator'), ('只读', 'viewer'))
+
+    def __init__(self, master, user=None):
+        super().__init__(master, '编辑 WebUI 用户' if user else '添加 WebUI 用户')
+        self._user = dict(user or {})
+        self._editing = bool(user)
+        self.build_header(
+            '编辑 WebUI 用户' if self._editing else '添加 WebUI 用户',
+            '管理员可管理全部功能；操作员可触发签到与修改定时；只读只能查看。')
+        form = ttk.Frame(self.container)
+        form.pack(fill='x', pady=(10, 0))
+
+        self.var_username = tk.StringVar(value=str(self._user.get('username') or ''))
+        self.var_display = tk.StringVar(value=str(self._user.get('displayName') or ''))
+        self.var_password = tk.StringVar(value='')
+        role_label = '只读'
+        for label, value in self.ROLES:
+            if value == (self._user.get('role') or 'viewer'):
+                role_label = label
+        self.var_role = tk.StringVar(value=role_label)
+        self.var_enabled = tk.BooleanVar(value=bool(self._user.get('enabled', True)))
+        self._password_entry = None
+
+        self.box_username = self.add_form_row(form, '用户名（3~32 位字母 / 数字 / _ . -）',
+                                              self.var_username, width=32)
+        if self._editing:
+            self.box_username.entry.configure(state='readonly')
+        self.box_display = self.add_form_row(form, '显示名（可选）', self.var_display, width=32)
+
+        role_box = ttk.Frame(form)
+        role_box.pack(fill='x', pady=(6, 0))
+        ttk.Label(role_box, text='角色').pack(anchor='w')
+        ttk.Combobox(role_box, textvariable=self.var_role, state='readonly', width=29,
+                     values=[label for label, _value in self.ROLES]).pack(anchor='w', pady=(2, 0))
+
+        label = '新密码（留空则不修改）' if self._editing else '密码（至少 8 位）'
+        self.box_password = self.add_form_row(form, label, self.var_password, width=32, show='*')
+
+        if self._editing:
+            ttk.Checkbutton(form, text='启用该用户', variable=self.var_enabled).pack(
+                anchor='w', pady=(8, 0))
+
+        self.build_footer([('取消', self.destroy), ('保存', self._on_ok)])
+        self.bind('<Return>', lambda e: self._on_ok())
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.finish(master, self.box_username.entry if not self._editing
+                    else self.box_display.entry)
+        self.wait_window(self)
+
+    def _role_value(self):
+        label = self.var_role.get()
+        for text, value in self.ROLES:
+            if text == label:
+                return value
+        return 'viewer'
+
+    def _on_ok(self):
+        username = self.var_username.get().strip()
+        password = self.var_password.get()
+        if not self._editing and not username:
+            messagebox.showwarning('添加用户', '请输入用户名。', parent=self)
+            return
+        if not self._editing and len(password) < 8:
+            messagebox.showwarning('添加用户', '密码至少 8 位。', parent=self)
+            return
+        if self._editing and password and len(password) < 8:
+            messagebox.showwarning('编辑用户', '新密码至少 8 位，或留空保持不变。', parent=self)
+            return
+        self.result = {
+            'username': username,
+            'displayName': self.var_display.get().strip(),
+            'password': password,
+            'role': self._role_value(),
+            'enabled': bool(self.var_enabled.get()),
+        }
+        self.destroy()
+
+
+class AccountList(ttk.Frame):
+    """账号列表：ttk.Treeview 实现，接口与旧的自绘列表保持一致。"""
+
+    def __init__(self, parent, app, on_activate=None, on_context=None):
+        super().__init__(parent)
+        self.app = app
+        self.on_activate = on_activate
+        self.on_context = on_context
+        self._empty = ('还没有账号', '')
+        self._rows_by_key = {}
+        self.tree = ttk.Treeview(self, columns=('name', 'status', 'credits', 'info'),
+                                 show='headings', selectmode='browse', height=5)
+        for cid, text, width, anchor in (
+                ('name', '名称', 170, 'w'), ('status', '状态', 90, 'center'),
+                ('credits', '积分', 100, 'e'), ('info', '信息', 520, 'w')):
+            self.tree.heading(cid, text=text)
+            self.tree.column(cid, width=width, anchor=anchor, stretch=(cid == 'info'))
+        vsb = ttk.Scrollbar(self, orient='vertical', command=self.tree.yview)
+        hsb = ttk.Scrollbar(self, orient='horizontal', command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.pack(side='left', fill='both', expand=True)
+        vsb.pack(side='right', fill='y')
+        hsb.pack(side='bottom', fill='x')
+        self.empty_label = ttk.Label(self, text='', style='Muted.TLabel')
+        self.tree.bind('<Double-1>', self._on_double)
+        self.tree.bind('<Button-3>', self._on_right)
+        self.tree.bind('<Return>', lambda e: self._activate())
+        self.refresh_theme(app.t)
+
+    def refresh_theme(self, t):
+        try:
+            self.tree.tag_configure('disabled', foreground=t['muted'])
+        except tk.TclError:
+            pass
+
+    def set_rows(self, rows, empty=None):
+        if empty is not None:
+            self._empty = empty
+        selected = self.get_selected()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self._rows_by_key = {}
+        for row in rows or []:
+            key = str(row.get('key'))
+            self._rows_by_key[key] = row
+            name = str(row.get('name') or '')
+            if row.get('group'):
+                name = '%s ｜ %s' % (row.get('group'), name)
+            tags = []
+            if row.get('disabled'):
+                tags.append('disabled')
+            self.tree.insert('', 'end', iid=key, values=(
+                name, str(row.get('status') or ''), str(row.get('credits') or ''),
+                str(row.get('sub') or '')), tags=tuple(tags))
+        if selected and selected in self._rows_by_key:
+            self.select_key(selected)
+        self._draw_empty()
+
+    def _draw_empty(self):
+        if self._rows_by_key:
+            self.empty_label.place_forget()
+            return
+        title, sub = self._empty if isinstance(self._empty, tuple) else (str(self._empty), '')
+        self.empty_label.configure(text=title + ('\n' + sub if sub else ''))
+        self.empty_label.place(relx=0.5, rely=0.4, anchor='center')
+
+    def get_selected(self):
+        sel = self.tree.selection()
+        return sel[0] if sel else None
+
+    def select_key(self, key):
+        key = str(key)
+        if key in self._rows_by_key:
+            self.tree.selection_set(key)
+            self.tree.focus(key)
+            self.tree.see(key)
+            return True
+        return False
+
+    def _activate(self):
+        key = self.get_selected()
+        if key and self.on_activate:
+            self.on_activate(key)
+
+    def _on_double(self, _event=None):
+        self._activate()
+
+    def _on_right(self, event):
+        key = self.tree.identify_row(event.y)
+        if not key:
+            return
+        self.tree.selection_set(key)
+        self.tree.focus(key)
+        if self.on_context:
+            self.on_context(event, key)
+
+
+class RegionFilter(ttk.Combobox):
+    """WorkBuddy 国内版 / 国际版筛选，保留旧接口的 .value 属性。"""
+
+    LABELS = (('all', '全部版本'), ('cn', '国内版'), ('global', '国际版'))
+
+    def __init__(self, parent, command=None):
+        super().__init__(parent, state='readonly', width=10,
+                         values=[label for _key, label in self.LABELS])
+        self._command = command
+        self.set(self.LABELS[0][1])
+        self.bind('<<ComboboxSelected>>', self._changed)
+
+    @property
+    def value(self):
+        label = self.get()
+        for key, text in self.LABELS:
+            if text == label:
+                return key
+        return 'all'
+
+    def set_value(self, value):
+        for key, text in self.LABELS:
+            if key == value:
+                self.set(text)
+                return
+        self.set(self.LABELS[0][1])
+
+    def _changed(self, _event=None):
+        if self._command is not None:
+            self._command()
+
 # ══════════════════════════════════════════════════════════════
 # 主界面
 # ══════════════════════════════════════════════════════════════
@@ -964,9 +1218,6 @@ class App(tk.Tk):
         if self.theme_name not in THEMES:
             self.theme_name = 'light'
         self.t = THEMES[self.theme_name]
-        self._stylers = []
-        self._tabbars = []
-        self._icon_img = None
 
         self.running = False
         self.extracting = False
@@ -984,9 +1235,6 @@ class App(tk.Tk):
         self._auto_fail_at = {vendor: None for vendor in VENDORS}
         self._catchup_pending = {vendor: False for vendor in VENDORS}
         self._credits_pending = False
-        self._compact = None
-        self._resize_job = None
-        self._wrap_labels = []
         self._startup_catchup_done = False
         self._startup_catchup_tries = 0
         self.tray = None
@@ -998,14 +1246,14 @@ class App(tk.Tk):
         self._api_lock = threading.Lock()
         self._api_snapshot = {}
         self._last_run_summary = {vendor: {} for vendor in VENDORS}
+        # WebUI：浏览器管理面板（独立端口、多用户、IP 风控）
+        self.webui_server = None
+        self.webui_auth = None
+        self._webui_lock = threading.Lock()
+        self._webui_last_error = ''
+        self._webui_users = {}
 
         self.title('%s %s' % (APP_TITLE, APP_VERSION))
-        try:
-            self._icon_img = tk.PhotoImage(data=LOGO_B64)
-            self.iconphoto(True, self._icon_img)
-        except Exception:
-            self._icon_img = None
-        # 按屏幕大小开窗：手机上远程操作服务器时，屏幕可能只有 1024×600
         self._apply_initial_geometry()
         self.configure(bg=self.t['bg'])
         self.protocol('WM_DELETE_WINDOW', self._on_close)
@@ -1014,8 +1262,8 @@ class App(tk.Tk):
         self._init_style()
         self._build_header()
         self._build_action_bar()
-        self._build_tabs()
         self._build_footer()
+        self._build_tabs()
         self._apply_config_to_widgets()
         self._apply_vendor_view()
         self.apply_theme(self.theme_name, save=False)
@@ -1028,8 +1276,6 @@ class App(tk.Tk):
 
         self.bind('<Control-s>', lambda e: self.save_config())
         self.bind('<F5>', lambda e: self.start_run('手动'))
-        self.bind('<Configure>', self._on_root_configure)
-        self.after(60, lambda: self._apply_layout_mode(True))
 
         self.log_ui('面板已启动，配置目录：%s' % CONFIG_DIR, 'dim')
         self.refresh_status()
@@ -1042,6 +1288,7 @@ class App(tk.Tk):
         if not selftest:
             self._init_tray()
             self._init_api()
+            self._init_webui()
             # 停机期间错过了签到：打开面板就补上，不必等到第二天
             self.after(3500, self._startup_catchup)
             if not self.cfg.get('accounts'):
@@ -1061,132 +1308,6 @@ class App(tk.Tk):
         self.geometry('%dx%d+%d+%d' % (width, height, x, y))
         # 允许缩到 560×420：再小就该上滚动条了
         self.minsize(560, 420)
-
-    # ---------- 自适应 ----------
-    def _on_root_configure(self, event):
-        if event.widget is not self:
-            return
-        if self._resize_job:
-            try:
-                self.after_cancel(self._resize_job)
-            except Exception:
-                pass
-        self._resize_job = self.after(140, self._apply_layout_mode)
-
-    def is_compact(self):
-        try:
-            return self.winfo_width() < COMPACT_WIDTH
-        except Exception:
-            return False
-
-    def _apply_layout_mode(self, force=False):
-        self._resize_job = None
-        compact = self.is_compact()
-        self._compact = compact
-        self._refresh_wraplength()
-        try:
-            self._reflow_action_bar(compact)
-            self._reflow_header(compact)
-            self._reflow_accounts_footer()
-        except Exception:
-            pass
-
-    def _reflow_accounts_footer(self):
-        btn = getattr(self, 'btn_switch', None)
-        box = getattr(self, '_show_tokens_box', None)
-        if btn is None or box is None:
-            return
-        try:
-            width = self.winfo_width()
-        except Exception:
-            width = 1000
-        if width < 880:
-            box.grid_configure(row=1, column=0, sticky='w', padx=0, pady=(6, 0))
-            btn.grid_configure(row=1, column=1, columnspan=3, sticky='e', padx=0, pady=(6, 0))
-        else:
-            box.grid_configure(row=0, column=2, columnspan=1, sticky='e', padx=(12, 0), pady=0)
-            btn.grid_configure(row=0, column=3, columnspan=1, sticky='e', padx=(10, 0), pady=0)
-
-    def _reflow_header(self, compact):
-        sub = getattr(self, '_header_sub', None)
-        if sub is None:
-            return
-        chips = getattr(self, '_header_chips', None)
-        chip_next = getattr(self, '_chip_next', None)
-        strip = getattr(self, '_header_strip', None)
-        chips_row = getattr(self, '_header_chips_row', None)
-        version = getattr(self, '_version_pill', None)
-        title = getattr(self, '_header_title', None)
-        try:
-            width = self.winfo_width()
-        except Exception:
-            width = 1000
-        if compact:
-            sub.pack_forget()
-            if chip_next is not None:
-                chip_next.pack_forget()
-            if chips is not None:
-                chips.pack_forget()
-            if version is not None:
-                if width < 720:
-                    version.pack_forget()
-                elif not version.winfo_ismapped():
-                    version.pack(side='left', padx=(10, 0), pady=(4, 0))
-            if title is not None:
-                size = 14 if width < 700 else 15
-                title.configure(font=(UI_FONT, size, 'bold'))
-            if hasattr(self, '_switch_holder'):
-                self._switch_holder.pack_configure(padx=(14 if width < 700 else 30, 0))
-            if chips_row is not None and not chips_row.winfo_ismapped():
-                if strip is not None:
-                    chips_row.pack(fill='x', padx=22, pady=(0, 10), before=strip)
-                else:
-                    chips_row.pack(fill='x', padx=22, pady=(0, 10))
-        else:
-            if not sub.winfo_ismapped():
-                sub.pack(anchor='w', pady=(1, 0))
-            if version is not None and not version.winfo_ismapped():
-                version.pack(side='left', padx=(10, 0), pady=(4, 0))
-            if title is not None:
-                title.configure(font=(UI_FONT, 16, 'bold'))
-            if chip_next is not None and not chip_next.winfo_ismapped():
-                chip_next.pack(side='left')
-            if chips is not None and not chips.winfo_ismapped():
-                chips.pack(side='right', padx=(0, 10))
-            if chips_row is not None:
-                chips_row.pack_forget()
-
-    def _reflow_action_bar(self, compact):
-        right = getattr(self, '_bar_right', None)
-        if right is None:
-            return
-        left = getattr(self, '_bar_left', None)
-        if compact:
-            # 窄屏：左侧操作独占整行（按钮自动换行），右侧「显示凭据 / 保存配置 / 立即签到」另起一行
-            if left is not None:
-                left.grid_configure(columnspan=2, sticky='we')
-            right.grid_configure(row=1, column=0, columnspan=2, sticky='w',
-                                 padx=(2, 0), pady=(0, 4))
-        else:
-            if left is not None:
-                left.grid_configure(columnspan=1, sticky='we')
-            right.grid_configure(row=0, column=1, columnspan=1, sticky='e',
-                                 padx=(0, 2), pady=(2, 2))
-
-    def _register_wrap(self, label):
-        self._wrap_labels.append(label)
-        return label
-
-    def _refresh_wraplength(self):
-        try:
-            width = max(240, self.winfo_width() - 100)
-        except Exception:
-            width = 600
-        for label in list(self._wrap_labels):
-            try:
-                label.configure(wraplength=width)
-            except tk.TclError:
-                pass
 
     # ---------- 托盘 ----------
     def _init_tray(self):
@@ -1228,16 +1349,529 @@ class App(tk.Tk):
         try:
             server = API.TraeApiServer(self, conf.get('host') or API.DEFAULT_HOST,
                                        conf.get('port') or API.DEFAULT_PORT,
-                                       conf.get('token') or '', self.api_events)
+                                       conf.get('token') or '', self.api_events,
+                                       password=conf.get('password') or '')
             if server.start():
                 self.api_server = server
-                self.log_ui('接口已启动：http://%s:%d（AstrBot 插件连这个端口）'
-                            % (server.host, server.port), 'ok')
+                mode = '，AES-256-GCM 加密通讯已开启' if server.password else ''
+                self.log_ui('接口已启动：http://%s:%d（AstrBot 插件连这个端口%s）'
+                            % (server.host, server.port, mode), 'ok')
             else:
                 self.log_ui('接口端口 %s 被占用，AstrBot 插件会连不上'
                             % (conf.get('port') or API.DEFAULT_PORT), 'warn')
         except Exception as e:                          # noqa: BLE001
             self.log_ui('接口启动失败：%s' % e, 'err')
+
+    def _stop_api(self):
+        server = self.api_server
+        self.api_server = None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:                           # noqa: BLE001
+                pass
+
+    def _restart_api(self):
+        self._stop_api()
+        self._init_api()
+
+    # ---------- WebUI 面板 ----------
+    def _init_webui(self):
+        if WEBUI is None:
+            self._webui_last_error = '缺少 worktrae_webui.py'
+            self.log_ui('worktrae_webui.py 缺失，WebUI 面板不可用', 'warn')
+            self._update_webui_status_label()
+            return
+        conf = self.cfg.get('webui') or {}
+        if not bool(conf.get('enabled', False)):
+            self._webui_last_error = ''
+            self._update_webui_status_label()
+            return
+        if self.webui_server is not None:
+            self._update_webui_status_label()
+            return
+        self._webui_last_error = ''
+        try:
+            if self.webui_auth is None:
+                self.webui_auth = WEBUI.AuthStore(paths.webui_auth_file())
+            code = self.webui_auth.ensure_setup_code()
+            server = WEBUI.WorkTraeWebUIServer(
+                self, self.webui_auth,
+                conf.get('host') or WEBUI.DEFAULT_HOST,
+                conf.get('port') or WEBUI.DEFAULT_PORT,
+                static_dir=WEBUI.default_static_dir(),
+                on_log=lambda msg, level='info': self.msgq.put(('log', msg)))
+            if server.start():
+                self.webui_server = server
+                self.log_ui('WebUI 已启动：http://%s:%d（浏览器访问，多用户 / 权限 / IP 风控）'
+                            % (server.host, server.port), 'ok')
+                if code:
+                    self.log_ui('WebUI 首次使用需要创建管理员：请到「WebUI」页签查看一次性初始化码', 'head')
+            else:
+                self._webui_last_error = '端口 %s 被占用或无法监听' % (
+                    conf.get('port') or WEBUI.DEFAULT_PORT)
+                self.log_ui('WebUI %s，WebUI 未启动' % self._webui_last_error, 'warn')
+        except Exception as e:                          # noqa: BLE001
+            self._webui_last_error = str(e)
+            self.log_ui('WebUI 启动失败：%s' % e, 'err')
+        self._update_webui_status_label()
+        self._refresh_webui_users()
+
+    def _stop_webui(self):
+        server = self.webui_server
+        self.webui_server = None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:                           # noqa: BLE001
+                pass
+
+    def _restart_webui(self):
+        self._stop_webui()
+        self._init_webui()
+        self._update_webui_status_label()
+
+    def _update_webui_status_label(self):
+        if not hasattr(self, 'var_webui_status'):
+            return
+        try:
+            server = self.webui_server
+            conf = self.cfg.get('webui') or {}
+            code = ''
+            if self.webui_auth is not None:
+                try:
+                    code = self.webui_auth.setup_code()
+                except Exception:
+                    code = ''
+            if server is None:
+                if bool(conf.get('enabled', False)):
+                    text = 'WebUI 已启用但未在运行'
+                    if self._webui_last_error:
+                        text += '：%s' % self._webui_last_error
+                    else:
+                        text += '（点「保存并应用」重试）'
+                else:
+                    text = 'WebUI 未启用'
+            else:
+                text = '运行中：http://%s:%d' % (server.host, server.port)
+                if server.host in ('0.0.0.0', '::'):
+                    text += '（本机 http://127.0.0.1:%d）' % server.port
+            self.var_webui_status.set(text)
+            if hasattr(self, 'var_webui_setup'):
+                hint = '监听地址 0.0.0.0 允许局域网访问，127.0.0.1 仅本机。'
+                if self.webui_auth is not None and self.webui_auth.initialized():
+                    self.var_webui_setup.set(
+                        '管理员已初始化，可在下方或浏览器 WebUI 里管理用户。' + hint)
+                elif code:
+                    self.var_webui_setup.set(
+                        '一次性初始化码：%s（仅在面板显示、不写入日志；在浏览器里创建管理员）。' % code + hint)
+                else:
+                    self.var_webui_setup.set(
+                        '启用 WebUI 后会生成一次性初始化码（10 位字母数字，显示在这里）。' + hint)
+        except Exception:                               # noqa: BLE001
+            pass
+
+    # ---------- WebUI 后端适配（HTTP 线程调用，不直接碰 Tk） ----------
+    @staticmethod
+    def _int_or(value, default):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _shared_config_from_disk(self):
+        """HTTP 线程安全地读取共享配置：优先磁盘（原子写入），失败退回内存。"""
+        disk = secure_store.load_config_file(CONFIG_FILE, {})
+        disk = disk if isinstance(disk, dict) else {}
+        fallback = self.cfg if isinstance(self.cfg, dict) else {}
+        out = {}
+        for key in ('schedule', 'api', 'webui'):
+            value = disk.get(key)
+            if not isinstance(value, dict):
+                value = fallback.get(key)
+            out[key] = copy.deepcopy(value) if isinstance(value, dict) else {}
+        return out
+
+    def webui_get_settings(self):
+        shared = self._shared_config_from_disk()
+        api_conf = shared.get('api') or {}
+        webui_conf = shared.get('webui') or {}
+        sch = shared.get('schedule') or {}
+        token = str(api_conf.get('token') or '')
+        password = str(api_conf.get('password') or '')
+        running_webui = self.webui_server is not None
+        return {
+            'ok': True,
+            'schedule': {
+                'time': str(sch.get('time') or DEFAULT_SIGN_TIME),
+                'retryEnabled': bool(sch.get('retryEnabled', True)),
+                'retryIntervalMin': self._int_or(sch.get('retryIntervalMin'), 60),
+                'retryMax': self._int_or(sch.get('retryMax'), 6),
+                'retryDeadline': str(sch.get('retryDeadline') or '23:30'),
+                'catchUp': bool(sch.get('catchUp', True)),
+            },
+            'api': {
+                'enabled': bool(api_conf.get('enabled', True)),
+                'host': str(api_conf.get('host') or (API.DEFAULT_HOST if API else '127.0.0.1')),
+                'port': self._int_or(api_conf.get('port'), API.DEFAULT_PORT if API else 8791),
+                'hasToken': bool(token),
+                'tokenMasked': mask_token(token) if token else '',
+                'hasPassword': bool(password),
+                'running': self.api_server is not None,
+            },
+            'webui': {
+                'enabled': bool(webui_conf.get('enabled', False)),
+                'host': str(webui_conf.get('host') or (WEBUI.DEFAULT_HOST if WEBUI else '127.0.0.1')),
+                'port': self._int_or(webui_conf.get('port'), WEBUI.DEFAULT_PORT if WEBUI else 8792),
+                'running': running_webui,
+                'url': ('http://%s:%d' % (self.webui_server.host, self.webui_server.port))
+                       if running_webui else '',
+                'initialized': bool(self.webui_auth.initialized())
+                               if self.webui_auth is not None else False,
+            },
+            'startup': {
+                'enabled': bool(startup_enabled()),
+                'supported': os.name == 'nt',
+            },
+        }
+
+    def webui_update_schedule(self, data):
+        data = data if isinstance(data, dict) else {}
+        hhmm = parse_hhmm(str(data.get('time') or '').strip())
+        if hhmm is None:
+            return {'ok': False, 'error': '签到时间格式应为 HH:MM，例如 00:02'}
+        deadline = parse_hhmm(str(data.get('retryDeadline') or '').strip())
+        if deadline is None:
+            return {'ok': False, 'error': '补签截止时间格式应为 HH:MM，例如 23:30'}
+
+        def int_field(key, lo, hi, label):
+            try:
+                value = int(data.get(key))
+            except (TypeError, ValueError):
+                return None, '%s 需要是整数' % label
+            if not lo <= value <= hi:
+                return None, '%s 需在 %d~%d 之间' % (label, lo, hi)
+            return value, ''
+
+        interval, err = int_field('retryIntervalMin', 5, 720, '补签间隔')
+        if err:
+            return {'ok': False, 'error': err}
+        retry_max, err = int_field('retryMax', 1, 30, '补签次数')
+        if err:
+            return {'ok': False, 'error': err}
+        schedule = {
+            'time': '%02d:%02d' % hhmm,
+            'retryEnabled': bool(data.get('retryEnabled', True)),
+            'retryIntervalMin': interval,
+            'retryMax': retry_max,
+            'retryDeadline': '%02d:%02d' % deadline,
+            'catchUp': bool(data.get('catchUp', True)),
+        }
+        self.msgq.put(('api_cmd', {'action': 'apply_schedule', 'schedule': schedule}))
+        return {'ok': True, 'schedule': schedule, 'message': '定时设置已保存'}
+
+    def webui_update_api(self, data):
+        data = data if isinstance(data, dict) else {}
+        cur = self._shared_config_from_disk().get('api') or {}
+        new = {
+            'enabled': bool(data.get('enabled', cur.get('enabled', True))),
+            'host': str(cur.get('host') or (API.DEFAULT_HOST if API else '127.0.0.1')),
+            'port': self._int_or(cur.get('port'), API.DEFAULT_PORT if API else 8791),
+            'token': str(cur.get('token') or ''),
+            'password': str(cur.get('password') or ''),
+        }
+        if 'host' in data:
+            host = str(data.get('host') or '').strip()
+            err = (WEBUI.validate_host(host) if WEBUI is not None
+                   else ('' if re.fullmatch(r'[A-Za-z0-9.\-:]{1,64}', host or '') else '监听地址格式不正确'))
+            if err:
+                return {'ok': False, 'error': err}
+            new['host'] = host
+        if 'port' in data:
+            if WEBUI is not None:
+                port, err = WEBUI.validate_port(data.get('port'))
+            else:
+                try:
+                    port = int(data.get('port'))
+                    err = '' if 1 <= port <= 65535 else '端口范围 1~65535'
+                except (TypeError, ValueError):
+                    port, err = None, '端口需要是整数'
+            if err:
+                return {'ok': False, 'error': err}
+            new['port'] = port
+        if data.get('clearToken'):
+            new['token'] = ''
+        elif str(data.get('token') or '').strip():
+            new['token'] = str(data.get('token')).strip()[:200]
+        if data.get('clearPassword'):
+            new['password'] = ''
+        elif str(data.get('password') or '').strip():
+            password = str(data.get('password')).strip()
+            if len(password) < 8:
+                return {'ok': False, 'error': '通讯密码至少 8 位'}
+            new['password'] = password[:200]
+        webui_conf = self._shared_config_from_disk().get('webui') or {}
+        if (new['enabled'] and bool(webui_conf.get('enabled', False))
+                and new['port'] == self._int_or(webui_conf.get('port'), 8792)):
+            return {'ok': False, 'error': '接口端口不能与 WebUI 端口相同'}
+        self.msgq.put(('api_cmd', {'action': 'apply_api', 'api': new}))
+        return {'ok': True, 'message': '接口配置已保存，接口正在按新配置重启'}
+
+    def webui_update_webui(self, data):
+        data = data if isinstance(data, dict) else {}
+        cur = self._shared_config_from_disk().get('webui') or {}
+        new = {
+            'enabled': bool(data.get('enabled', cur.get('enabled', False))),
+            'host': str(cur.get('host') or (WEBUI.DEFAULT_HOST if WEBUI else '127.0.0.1')),
+            'port': self._int_or(cur.get('port'), WEBUI.DEFAULT_PORT if WEBUI else 8792),
+        }
+        if 'host' in data:
+            host = str(data.get('host') or '').strip()
+            err = (WEBUI.validate_host(host) if WEBUI is not None
+                   else ('' if re.fullmatch(r'[A-Za-z0-9.\-:]{1,64}', host or '') else '监听地址格式不正确'))
+            if err:
+                return {'ok': False, 'error': err}
+            new['host'] = host
+        if 'port' in data:
+            if WEBUI is not None:
+                port, err = WEBUI.validate_port(data.get('port'))
+            else:
+                try:
+                    port = int(data.get('port'))
+                    err = '' if 1 <= port <= 65535 else '端口范围 1~65535'
+                except (TypeError, ValueError):
+                    port, err = None, '端口需要是整数'
+            if err:
+                return {'ok': False, 'error': err}
+            new['port'] = port
+        api_conf = self._shared_config_from_disk().get('api') or {}
+        if (new['enabled'] and bool(api_conf.get('enabled', True))
+                and new['port'] == self._int_or(api_conf.get('port'), 8791)):
+            return {'ok': False, 'error': 'WebUI 端口不能与机器人接口端口相同'}
+        self.msgq.put(('api_cmd', {'action': 'apply_webui', 'webui': new}))
+        if new['enabled']:
+            message = 'WebUI 配置已保存，服务正在重启'
+        else:
+            message = 'WebUI 已关闭，可在桌面面板的「WebUI」页签重新开启'
+        return {'ok': True, 'message': message}
+
+    def webui_update_startup(self, data):
+        """开机自启动（写入 Windows「启动」文件夹快捷方式）。"""
+        data = data if isinstance(data, dict) else {}
+        want = bool(data.get('enabled'))
+        ok, msg = set_startup_enabled(want)
+        if not ok:
+            return {'ok': False, 'error': msg, 'message': msg}
+        self.msgq.put(('api_cmd', {'action': 'sync_startup', 'enabled': want}))
+        return {'ok': True, 'enabled': want, 'message': msg}
+
+    # 与 WorkTraeWebUIServer 约定的后端方法名（HTTP 线程调用）
+    def get_settings(self):
+        return self.webui_get_settings()
+
+    def update_schedule(self, data):
+        return self.webui_update_schedule(data)
+
+    def update_api(self, data):
+        return self.webui_update_api(data)
+
+    def update_webui(self, data):
+        return self.webui_update_webui(data)
+
+    def update_startup(self, data):
+        return self.webui_update_startup(data)
+
+    # ---------- WebUI 用户管理（桌面面板直接读写 data/worktrae_webui.json） ----------
+    def _get_webui_auth(self):
+        if WEBUI is None:
+            messagebox.showerror('缺少模块', '同目录下找不到 worktrae_webui.py。', parent=self)
+            return None
+        if self.webui_auth is None:
+            try:
+                self.webui_auth = WEBUI.AuthStore(paths.webui_auth_file())
+            except Exception as e:                      # noqa: BLE001
+                messagebox.showerror('读取失败', str(e), parent=self)
+                return None
+        return self.webui_auth
+
+    def _refresh_webui_users(self):
+        if not hasattr(self, 'webui_users_tree'):
+            return
+        auth = self.webui_auth
+        users = []
+        if auth is not None:
+            try:
+                users = auth.list_users()
+            except Exception:
+                users = []
+        tree = self.webui_users_tree
+        for iid in tree.get_children():
+            tree.delete(iid)
+        role_labels = {'admin': '管理员', 'operator': '操作员', 'viewer': '只读'}
+        self._webui_users = {}
+        for item in users:
+            uid = str(item.get('id') or '')
+            self._webui_users[uid] = item
+            tree.insert('', 'end', iid=uid, values=(
+                str(item.get('username') or ''),
+                str(item.get('displayName') or ''),
+                role_labels.get(str(item.get('role') or ''), str(item.get('role') or '')),
+                '启用' if item.get('enabled', True) else '停用',
+                str(item.get('lastLoginAt') or '从未登录').replace('T', ' ')[:19],
+            ))
+        if hasattr(self, 'var_webui_user_info'):
+            self.var_webui_user_info.set('共 %d 个用户' % len(users))
+
+    def _selected_webui_user(self, action='操作'):
+        sel = self.webui_users_tree.selection() if hasattr(self, 'webui_users_tree') else ()
+        if not sel:
+            messagebox.showinfo(action, '请先在用户列表里选中一个用户。', parent=self)
+            return None
+        return self._webui_users.get(sel[0])
+
+    def _webui_add_user(self):
+        auth = self._get_webui_auth()
+        if auth is None:
+            return
+        dlg = WebUserDialog(self, None)
+        data = dlg.result
+        if not data:
+            return
+        try:
+            existing = auth.list_users()
+        except Exception:
+            existing = []
+        if not existing and data['role'] != 'admin':
+            if not messagebox.askyesno(
+                    '还没有管理员',
+                    '这是第一个 WebUI 用户，选「操作员 / 只读」将没有管理员能管理系统。\n'
+                    '仍然继续吗？', parent=self):
+                return
+        res = auth.create_user('桌面面板', data['username'], data['password'],
+                               data['role'], data['displayName'])
+        if not res.get('ok'):
+            messagebox.showwarning('添加失败', res.get('message') or res.get('error') or '添加失败',
+                                   parent=self)
+            return
+        self.log_ui('已添加 WebUI 用户：%s' % data['username'], 'ok')
+        self._refresh_webui_users()
+        self._update_webui_status_label()
+
+    def _webui_edit_user(self):
+        auth = self._get_webui_auth()
+        if auth is None:
+            return
+        user = self._selected_webui_user('编辑用户')
+        if not user:
+            return
+        dlg = WebUserDialog(self, user)
+        data = dlg.result
+        if not data:
+            return
+        patch = {'displayName': data['displayName'], 'role': data['role'],
+                 'enabled': data['enabled']}
+        if data.get('password'):
+            patch['password'] = data['password']
+        res = auth.update_user('', '桌面面板', str(user.get('id') or ''), patch)
+        if not res.get('ok'):
+            messagebox.showwarning('修改失败', res.get('message') or '修改失败', parent=self)
+            return
+        self.log_ui('已更新 WebUI 用户：%s' % (user.get('username') or ''), 'ok')
+        self._refresh_webui_users()
+
+    def _webui_toggle_user(self):
+        auth = self._get_webui_auth()
+        if auth is None:
+            return
+        user = self._selected_webui_user('启用/停用')
+        if not user:
+            return
+        new_enabled = not bool(user.get('enabled', True))
+        res = auth.update_user('', '桌面面板', str(user.get('id') or ''),
+                               {'enabled': new_enabled})
+        if not res.get('ok'):
+            messagebox.showwarning('操作失败', res.get('message') or '操作失败', parent=self)
+            return
+        self.log_ui('WebUI 用户 %s 已%s' % (
+            user.get('username') or '', '启用' if new_enabled else '停用'), 'ok')
+        self._refresh_webui_users()
+
+    def _webui_delete_user(self):
+        auth = self._get_webui_auth()
+        if auth is None:
+            return
+        user = self._selected_webui_user('删除用户')
+        if not user:
+            return
+        if not messagebox.askyesno(
+                '删除用户',
+                '确定删除 WebUI 用户「%s」吗？' % (user.get('username') or ''),
+                parent=self):
+            return
+        res = auth.delete_user('', '桌面面板', str(user.get('id') or ''))
+        if not res.get('ok'):
+            messagebox.showwarning('删除失败', res.get('message') or '删除失败', parent=self)
+            return
+        self.log_ui('已删除 WebUI 用户：%s' % (user.get('username') or ''), 'ok')
+        self._refresh_webui_users()
+
+    def _save_webui_config(self):
+        host = str(self.var_webui_host.get()).strip() or '127.0.0.1'
+        if WEBUI is not None:
+            err = WEBUI.validate_host(host)
+        else:
+            err = '' if re.fullmatch(r'[A-Za-z0-9.\-:]{1,64}', host) else '监听地址格式不正确'
+        if err:
+            messagebox.showwarning('WebUI 设置', err, parent=self)
+            return False
+        if WEBUI is not None:
+            port_v, err = WEBUI.validate_port(self.var_webui_port.get())
+        else:
+            try:
+                port_v = int(str(self.var_webui_port.get()).strip())
+                err = '' if 1 <= port_v <= 65535 else '端口需要是 1~65535 的整数'
+            except (TypeError, ValueError):
+                port_v, err = None, '端口需要是 1~65535 的整数'
+        if err:
+            messagebox.showwarning('WebUI 设置', err, parent=self)
+            return False
+        enabled = bool(self.var_webui_enabled.get())
+        api_conf = self.cfg.get('api') or {}
+        if (enabled and bool(api_conf.get('enabled', True))
+                and port_v == self._int_or(api_conf.get('port'), 8791)):
+            messagebox.showwarning('WebUI 设置', 'WebUI 端口不能与机器人接口端口相同。', parent=self)
+            return False
+        new = {'enabled': enabled, 'host': host, 'port': port_v}
+        old = copy.deepcopy(self.cfg.get('webui') or {})
+        self.cfg['webui'] = new
+        self.cfgs[self.vendor]['webui'] = copy.deepcopy(new)
+        self._write_config_files()
+        if old != new or (enabled and self.webui_server is None):
+            self._restart_webui()
+        else:
+            self._update_webui_status_label()
+        self._refresh_webui_users()
+        self.log_ui('WebUI 设置已保存：%s' % self.var_webui_status.get(), 'ok')
+        return True
+
+    def _on_webui_toggle(self):
+        if not self._save_webui_config():
+            self.var_webui_enabled.set(bool((self.cfg.get('webui') or {}).get('enabled', False)))
+
+    def _open_webui_page(self):
+        server = self.webui_server
+        if server is None:
+            if not self._save_webui_config() or self.webui_server is None:
+                messagebox.showinfo('WebUI 未运行',
+                                    '请先启用 WebUI，并确认端口没有被占用。', parent=self)
+                return
+            server = self.webui_server
+        host = server.host
+        if host in ('0.0.0.0', '::', ''):
+            host = '127.0.0.1'
+        import webbrowser
+        webbrowser.open('http://%s:%d' % (host, server.port))
+
 
     def _vendor_snapshot(self, vendor):
         cfg = self.cfgs.get(vendor) or {}
@@ -1390,7 +2024,8 @@ class App(tk.Tk):
         action = str(payload.get('action') or '')
         if action == 'checkin':
             vendor = str(payload.get('vendor') or self.vendor)
-            reason = 'AstrBot：%s' % (payload.get('reason') or '远程触发')
+            raw_reason = str(payload.get('reason') or '远程触发')
+            reason = raw_reason if raw_reason.startswith('WebUI') else 'AstrBot：%s' % raw_reason
             started = self.start_run(reason, interactive=False, vendor=vendor)
             self.log_ui('外部接口请求 %s 签到，%s' % (
                 VENDOR_NAMES.get(vendor, vendor), '已受理' if started else '未能受理'),
@@ -1402,65 +2037,44 @@ class App(tk.Tk):
                 self.save_config(silent=True)
                 self._refresh_api_snapshot()
                 self.log_ui('外部接口把定时签到改为 %s' % text, 'ok')
+        elif action == 'apply_schedule':
+            sch = payload.get('schedule') or {}
+            try:
+                self.var_time.set(str(sch.get('time') or DEFAULT_SIGN_TIME))
+                self.var_retry.set(bool(sch.get('retryEnabled', True)))
+                self.var_retry_min.set(str(sch.get('retryIntervalMin') or 60))
+                self.var_retry_max.set(str(sch.get('retryMax') or 6))
+                self.var_deadline.set(str(sch.get('retryDeadline') or '23:30'))
+                self.var_catchup.set(bool(sch.get('catchUp', True)))
+                if self.save_config(silent=True):
+                    self._refresh_api_snapshot()
+                    self.log_ui('WebUI 更新了定时设置：%s' % self.var_time.get(), 'ok')
+            except Exception as e:                      # noqa: BLE001
+                self.log_ui('WebUI 定时设置应用失败：%s' % e, 'err')
+        elif action == 'apply_api':
+            api_conf = payload.get('api')
+            if isinstance(api_conf, dict):
+                self.cfg['api'] = dict(api_conf)
+                self._write_config_files()
+                self._apply_config_to_widgets()
+                self._restart_api()
+                self._refresh_api_snapshot()
+                self.log_ui('WebUI 更新了机器人接口配置', 'ok')
+        elif action == 'apply_webui':
+            webui_conf = payload.get('webui')
+            if isinstance(webui_conf, dict):
+                self.cfg['webui'] = dict(webui_conf)
+                self._write_config_files()
+                self._apply_config_to_widgets()
+                self.log_ui('WebUI 更新了 WebUI 服务配置，正在重启', 'ok')
+                # 先让 HTTP 响应写回浏览器，再重启服务
+                self.after(350, self._restart_webui)
+        elif action == 'sync_startup':
+            self.var_startup.set(bool(payload.get('enabled')))
+            self.log_ui('WebUI 更新了开机自启动：%s' % (
+                '开启' if payload.get('enabled') else '关闭'), 'ok')
 
     # ---------- 主题与基础控件 ----------
-    def _reg(self, widget, apply_fn):
-        self._stylers.append((widget, apply_fn))
-        try:
-            apply_fn(self.t)
-        except tk.TclError:
-            pass
-
-    def _frame(self, parent, role='bg', **kw):
-        frame = tk.Frame(parent, bg=self.t[role], **kw)
-        self._reg(frame, lambda t, w=frame, r=role: w.configure(bg=t[r]))
-        return frame
-
-    def _label(self, parent, text=None, fg='text', bg=None, font=None, **kw):
-        widget = tk.Label(parent, text=text, fg=self.t[fg],
-                          bg=self.t[bg] if bg else parent.cget('bg'),
-                          font=font or (UI_FONT, 10), **kw)
-
-        def apply(t, w=widget, fk=fg, bk=bg, p=parent):
-            try:
-                w.configure(fg=t[fk], bg=t[bk] if bk else p.cget('bg'))
-            except tk.TclError:
-                pass
-        self._reg(widget, apply)
-        return widget
-
-    def _button(self, parent, text, command, kind='secondary', icon='', **kw):
-        return RoundButton(parent, self, text, command, kind=kind, icon=icon, **kw)
-
-    def _entry(self, parent, variable, width=20, show='', bg_key=None):
-        return InputBox(parent, self, variable, width=width, show=show, bg_key=bg_key)
-
-    def _text(self, parent, kind='input', height=3, wrap='char', font=None):
-        if kind == 'log':
-            bg_key, fg_key = 'log_bg', 'log_fg'
-            highlight = 0
-        else:
-            bg_key, fg_key = 'input_bg', 'input_fg'
-            highlight = 1
-        widget = tk.Text(
-            parent, height=height, wrap=wrap, font=font or (UI_FONT, 9),
-            bg=self.t[bg_key], fg=self.t[fg_key],
-            insertbackground=self.t[fg_key], relief='flat', bd=0,
-            highlightthickness=highlight,
-            highlightbackground=self.t['input_border'],
-            highlightcolor=self.t['accent'])
-
-        def apply(t, w=widget, bk=bg_key, fk=fg_key, hl=highlight):
-            try:
-                w.configure(bg=t[bk], fg=t[fk], insertbackground=t[fk])
-                if hl:
-                    w.configure(highlightbackground=t['input_border'],
-                                highlightcolor=t['accent'])
-            except tk.TclError:
-                pass
-        self._reg(widget, apply)
-        return widget
-
     def _init_style(self):
         style = ttk.Style(self)
         try:
@@ -1469,54 +2083,76 @@ class App(tk.Tk):
             pass
         self._ttk = style
 
-    def _style_ttk(self):
-        style_ttk_scrollbars(self._ttk, self.t)
-
     def apply_theme(self, name, save=True):
         if name not in THEMES:
             name = 'light'
         self.theme_name = name
         self.t = THEMES[name]
-        self.configure(bg=self.t['bg'])
-        self._style_ttk()
-        for widget, apply_fn in list(self._stylers):
-            if not widget.winfo_exists():
-                continue
+        t = self.t
+        try:
+            self.configure(bg=t['bg'])
+        except tk.TclError:
+            pass
+        style = self._ttk
+        try:
+            style.configure('.', background=t['bg'], foreground=t['fg'],
+                            font=(UI_FONT, 9))
+            style.configure('TFrame', background=t['bg'])
+            style.configure('TLabel', background=t['bg'], foreground=t['fg'],
+                            font=(UI_FONT, 9))
+            style.configure('Muted.TLabel', background=t['bg'], foreground=t['muted'],
+                            font=(UI_FONT, 9))
+            style.configure('TLabelframe', background=t['bg'], foreground=t['fg'])
+            style.configure('TLabelframe.Label', background=t['bg'], foreground=t['fg'])
+            style.configure('TButton', padding=(5, 2), font=(UI_FONT, 9))
+            style.configure('TCheckbutton', background=t['bg'], foreground=t['fg'],
+                            font=(UI_FONT, 9))
+            style.configure('TRadiobutton', background=t['bg'], foreground=t['fg'],
+                            font=(UI_FONT, 9))
+            style.configure('TNotebook', background=t['bg'])
+            style.configure('TNotebook.Tab', padding=(8, 3), font=(UI_FONT, 9))
+            style.configure('Treeview', background=t['panel'], fieldbackground=t['panel'],
+                            foreground=t['fg'], font=(UI_FONT, 9), rowheight=22)
+            style.map('Treeview', background=[('selected', t['sel'])],
+                      foreground=[('selected', t['fg'])])
+            style.configure('Treeview.Heading', background=t['bg'], foreground=t['fg'],
+                            font=(UI_FONT, 9, 'bold'))
+            style.configure('TEntry', fieldbackground=t['panel'], foreground=t['fg'],
+                            font=(UI_FONT, 9))
+            style.configure('TCombobox', fieldbackground=t['panel'], foreground=t['fg'],
+                            font=(UI_FONT, 9))
+        except Exception:
+            pass
+        if hasattr(self, 'settings_canvas'):
             try:
-                apply_fn(self.t)
+                self.settings_canvas.configure(bg=t['bg'])
             except tk.TclError:
                 pass
-        for tabbar in self._tabbars:
-            tabbar.restyle()
+        for name_txt in ('txt_dev_key', 'txt_dev_pub'):
+            widget = getattr(self, name_txt, None)
+            if widget is not None:
+                try:
+                    widget.configure(bg=t['panel'], fg=t['fg'], insertbackground=t['fg'])
+                except tk.TclError:
+                    pass
         if hasattr(self, 'log_text'):
+            self.log_text.configure(bg=t['log_bg'], fg=t['log_fg'],
+                                    insertbackground=t['log_fg'])
             for tag, key in (('ok', 'ok'), ('err', 'err'), ('warn', 'warn'),
                              ('dim', 'muted'), ('head', 'accent')):
-                self.log_text.tag_configure(tag, foreground=self.t[key])
+                self.log_text.tag_configure(tag, foreground=t[key])
         if hasattr(self, 'row_menu'):
             try:
-                self.row_menu.configure(bg=self.t['card'], fg=self.t['text'],
-                                        activebackground=self.t['accent'],
-                                        activeforeground=self.t['accent_fg'])
+                self.row_menu.configure(bg=t['panel'], fg=t['fg'],
+                                        activebackground=t['sel'], activeforeground=t['fg'])
             except tk.TclError:
                 pass
         if hasattr(self, 'var_theme_now'):
             self.var_theme_now.set('当前：%s' % ('浅色' if name == 'light' else '深色'))
-        if hasattr(self, '_header_theme_btn'):
-            self._header_theme_btn.configure(
-                icon=Icons.MOON if name == 'light' else Icons.SUN)
-        if hasattr(self, '_theme_btn_light') and hasattr(self, '_theme_btn_dark'):
-            self._theme_btn_light.set_kind('primary' if name == 'light' else 'secondary')
-            self._theme_btn_dark.set_kind('primary' if name == 'dark' else 'secondary')
-        if hasattr(self, '_draw_header_strip'):
-            self._draw_header_strip()
-        if hasattr(self, 'vendor_switch'):
-            self.vendor_switch._draw()
-        if hasattr(self, '_chip_status'):
-            self._sync_chip_pills()
+        if hasattr(self, 'var_theme_choice'):
+            self.var_theme_choice.set(name)
         if hasattr(self, 'account_list'):
-            self.account_list._draw_empty()
-        if hasattr(self, 'log_card'):
-            self.log_card._redraw()
+            self.account_list.refresh_theme(t)
         if save:
             for vendor in VENDORS:
                 self.cfgs[vendor].setdefault('ui', {})['theme'] = name
@@ -1524,141 +2160,362 @@ class App(tk.Tk):
             self.save_config(silent=True)
             self.var_footer.set('已切换到%s主题' % ('浅色' if name == 'light' else '深色'))
 
-    def toggle_theme(self):
-        self.apply_theme('dark' if self.theme_name == 'light' else 'light')
-
-    # ---------- 头部 ----------
+    # ---------- 界面构建（纯 ttk） ----------
     def _build_header(self):
-        t = self.t
-        header = self._frame(self, 'hero')
-        header.pack(fill='x')
-        inner = self._frame(header, 'hero')
-        inner.pack(fill='x', padx=22, pady=(14, 12))
-        self._header_inner = inner
-
-        left = self._frame(inner, 'hero')
-        left.pack(side='left')
-        self._logo_label = tk.Label(left, image=self._icon_img, bg=t['hero'], bd=0)
-        if self._icon_img is not None:
-            self._logo_label.pack(side='left', padx=(0, 12))
-        self._reg(self._logo_label, lambda tt, w=self._logo_label: w.configure(bg=tt['hero']))
-        title_col = self._frame(left, 'hero')
-        title_col.pack(side='left')
-        title_row = self._frame(title_col, 'hero')
-        title_row.pack(anchor='w')
+        bar = ttk.Frame(self, padding=(10, 8, 10, 2))
+        bar.pack(fill='x')
         self.var_header_title = tk.StringVar(value=APP_TITLE)
-        self._header_title = self._label(title_row, textvariable=self.var_header_title,
-                                         fg='hero_fg', bg='hero', font=(UI_FONT, 16, 'bold'))
-        self._header_title.pack(side='left')
-        self._version_pill = Pill(title_row, self, APP_VERSION, kind='hero_plain', font_size=8,
-                                  height=22, padx=9, bg_key='hero')
-        self._version_pill.pack(side='left', padx=(10, 0), pady=(4, 0))
-        self.var_header_sub = tk.StringVar(value='多账号 · 每日定时签到 · 失败自动补签')
-        self._header_sub = self._label(title_col, textvariable=self.var_header_sub,
-                                       fg='hero_muted', bg='hero', font=(UI_FONT, 9))
-        self._header_sub.pack(anchor='w', pady=(1, 0))
+        ttk.Label(bar, textvariable=self.var_header_title,
+                  font=(UI_FONT, 12, 'bold')).pack(side='left')
+        ttk.Label(bar, text=APP_VERSION, style='Muted.TLabel').pack(side='left', padx=(6, 0))
 
-        switch_holder = self._frame(inner, 'hero')
-        switch_holder.pack(side='left', padx=(30, 0))
-        self._switch_holder = switch_holder
-        self.vendor_switch = SegmentedControl(
-            switch_holder, self, [(v, VENDOR_NAMES[v]) for v in VENDORS], self.vendor,
-            command=self.switch_vendor, bg_key='hero')
-        self.vendor_switch.pack()
-        self.btn_vendor = None
+        ttk.Label(bar, text='平台：').pack(side='left', padx=(16, 0))
+        self.var_vendor = tk.StringVar(value=self.vendor)
+        for vendor in VENDORS:
+            ttk.Radiobutton(bar, text=VENDOR_NAMES[vendor], value=vendor,
+                            variable=self.var_vendor,
+                            command=lambda: self.switch_vendor(self.var_vendor.get())).pack(
+                side='left')
 
-        right = self._frame(inner, 'hero')
-        right.pack(side='right')
-        self._header_theme_btn = RoundButton(
-            right, self, '', self.toggle_theme, kind='hero_ghost',
-            icon=Icons.MOON if self.theme_name == 'light' else Icons.SUN,
-            height=34, padx=10, radius=9, bg_key='hero')
-        self._header_theme_btn.pack(side='right')
-        self._header_chips = self._frame(right, 'hero')
-        self._header_chips.pack(side='right', padx=(0, 10))
+        self.btn_run = ttk.Button(bar, text='立即签到',
+                                  command=lambda: self.start_run('手动'))
+        self.btn_run.pack(side='right')
+        ttk.Button(bar, text='保存配置', command=self.save_config).pack(
+            side='right', padx=(0, 6))
+
+        status = ttk.Frame(self, padding=(10, 0, 10, 4))
+        status.pack(fill='x')
         self.var_chip_status = tk.StringVar(value='今日 0/0 已签到')
         self.var_chip_next = tk.StringVar(value='下次自动：--:--')
-        self._chip_status = Pill(self._header_chips, self, self.var_chip_status.get(),
-                                 kind='hero', dot=True, font_size=9, height=30,
-                                 padx=12, bg_key='hero')
-        self._chip_status.pack(side='left', padx=(0, 8))
-        self._chip_next = Pill(self._header_chips, self, self.var_chip_next.get(),
-                               kind='hero_plain', font_size=9, height=30,
-                               padx=12, bg_key='hero')
-        self._chip_next.pack(side='left')
-        self.var_chip_status.trace_add('write', lambda *a: self._sync_chip_pills())
-        self.var_chip_next.trace_add('write', lambda *a: self._sync_chip_pills())
+        ttk.Label(status, textvariable=self.var_chip_status).pack(side='left')
+        ttk.Label(status, textvariable=self.var_chip_next,
+                  style='Muted.TLabel').pack(side='left', padx=(16, 0))
 
-        # 窄屏状态条（副标题与右侧胶囊收起后显示在第二行）
-        self._header_chips_row = self._frame(header, 'hero')
-        self._chip_status_s = Pill(self._header_chips_row, self, self.var_chip_status.get(),
-                                   kind='hero', dot=True, font_size=8, height=26,
-                                   padx=10, bg_key='hero')
-        self._chip_status_s.pack(side='left', padx=(0, 8))
-        self._chip_next_s = Pill(self._header_chips_row, self, self.var_chip_next.get(),
-                                 kind='hero_plain', font_size=8, height=26,
-                                 padx=10, bg_key='hero')
-        self._chip_next_s.pack(side='left')
+    def _build_action_bar(self):
+        bar = ttk.Frame(self, padding=(10, 2, 10, 6))
+        bar.pack(fill='x')
+        for text, command in (
+                ('读取本机账号', lambda: self.extract_accounts(False)),
+                ('添加账号', self.add_account),
+                ('编辑', self.edit_account),
+                ('重命名', self.rename_account),
+                ('启用/停用', self.toggle_account),
+                ('删除', self.delete_account),
+                ('刷新', self.refresh_list)):
+            ttk.Button(bar, text=text, command=command).pack(side='left', padx=(0, 5))
+        ttk.Separator(self).pack(fill='x')
 
-        self._header_strip = tk.Canvas(header, height=3, highlightthickness=0, bd=0,
-                                       bg=t['hero'])
-        self._header_strip.pack(fill='x')
-        self._reg(self._header_strip, lambda tt, w=self._header_strip: w.configure(bg=tt['hero']))
-        self._header_strip.bind('<Configure>', lambda e: self._draw_header_strip())
-        self._stylers.append((self._header_strip, lambda tt: self._draw_header_strip()))
+    def _build_footer(self):
+        bar = ttk.Frame(self, padding=(10, 4))
+        bar.pack(fill='x', side='bottom')
+        self.var_footer = tk.StringVar(value='准备就绪')
+        ttk.Label(bar, textvariable=self.var_footer).pack(side='left')
+        self.var_footer_right = tk.StringVar(value='')
+        ttk.Label(bar, textvariable=self.var_footer_right).pack(side='right')
 
-    def _draw_header_strip(self):
-        try:
-            c = self._header_strip
-            w = max(c.winfo_width(), 1)
-            c.delete('all')
-            c1, c2, c3 = (79, 107, 255), (34, 211, 238), (124, 92, 255)
-            for x in range(0, w, 2):
-                k = x / float(max(1, w - 1))
-                if k < 0.5:
-                    p = k / 0.5
-                    a, b = c1, c3
-                else:
-                    p = (k - 0.5) / 0.5
-                    a, b = c3, c2
-                color = '#%02x%02x%02x' % (
-                    int(a[0] + (b[0] - a[0]) * p),
-                    int(a[1] + (b[1] - a[1]) * p),
-                    int(a[2] + (b[2] - a[2]) * p))
-                c.create_line(x, 0, x, 3, fill=color)
-        except tk.TclError:
-            pass
+    def _build_tabs(self):
+        self.main_tabs = ttk.Notebook(self)
+        self.main_tabs.pack(fill='both', expand=True, padx=8, pady=(6, 0))
+        self.page_accounts = ttk.Frame(self.main_tabs, padding=8)
+        self.page_settings = ttk.Frame(self.main_tabs, padding=8)
+        self.page_webui = ttk.Frame(self.main_tabs, padding=8)
+        self.page_log = ttk.Frame(self.main_tabs, padding=8)
+        self.main_tabs.add(self.page_accounts, text=' 账号 ')
+        self.main_tabs.add(self.page_settings, text=' 设置 ')
+        self.main_tabs.add(self.page_webui, text=' WebUI ')
+        self.main_tabs.add(self.page_log, text=' 运行日志 ')
+        self._build_accounts_page(self.page_accounts)
+        self._build_settings_page(self.page_settings)
+        self._build_webui_page(self.page_webui)
+        self._build_log_page(self.page_log)
+        self.main_tabs.select(self.page_accounts)
 
-    def _sync_chip_pills(self):
-        if not hasattr(self, '_chip_status'):
-            return
-        text = self.var_chip_status.get()
-        kind = 'hero'
-        if '尚未' in text:
-            kind = 'hero_plain'
-        elif '今日' in text and '/' in text:
-            try:
-                done, total = text.split('今日', 1)[1].split('已签到', 1)[0].strip().split('/')
-                kind = 'hero' if int(done) >= int(total) else 'hero_warn'
-            except Exception:
-                kind = 'hero'
-        self._chip_status.set(text=text, kind=kind)
-        self._chip_next.set(text=self.var_chip_next.get())
-        if hasattr(self, '_chip_status_s'):
-            self._chip_status_s.set(text=text, kind=kind)
-            self._chip_next_s.set(text=self.var_chip_next.get())
+    def _build_accounts_page(self, page):
+        top = ttk.Frame(page)
+        top.pack(fill='x', pady=(0, 6))
+        left = ttk.Frame(top)
+        left.pack(side='left')
+        self._accounts_left = left
+        ttk.Label(left, text='账号列表', font=(UI_FONT, 10, 'bold')).pack(side='left')
+        self.wb_region_filter = RegionFilter(left, command=self.refresh_status)
+        self.var_show_tokens = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text='显示凭据', variable=self.var_show_tokens,
+                        command=self.refresh_status).pack(side='right')
+
+        # 先占住底部，窗口再矮也不会把底部按钮/提示挤掉
+        self.hint_label = ttk.Label(page, text='', style='Muted.TLabel',
+                                    wraplength=880, justify='left')
+        self.hint_label.pack(side='bottom', fill='x', pady=(4, 0))
+        bottom = ttk.Frame(page)
+        bottom.pack(side='bottom', fill='x', pady=(6, 0))
+        self.var_live_account = tk.StringVar(value='')
+        ttk.Label(bottom, textvariable=self.var_live_account,
+                  style='Muted.TLabel').pack(side='left')
+        self.btn_switch = ttk.Button(bottom, text='切换到此账号',
+                                     command=self.switch_to_selected)
+        self.btn_switch.pack(side='right')
+        self.var_account_count = tk.StringVar(value='共 0 个账号')
+        ttk.Label(bottom, textvariable=self.var_account_count).pack(side='right', padx=(0, 8))
+
+        wrap = ttk.Frame(page)
+        wrap.pack(fill='both', expand=True)
+        self.account_list = AccountList(wrap, self,
+                                        on_activate=lambda key: self.edit_account(),
+                                        on_context=self._on_account_context)
+        self.account_list.pack(fill='both', expand=True)
+        self._build_row_menu()
+
+    def _section(self, parent, title):
+        box = ttk.LabelFrame(parent, text=title, padding=8)
+        box.pack(fill='x', pady=(0, 10))
+        return box
+
+    def _build_settings_page(self, page):
+        self.settings_canvas = tk.Canvas(page, highlightthickness=0, bd=0, height=80)
+        vsb = ttk.Scrollbar(page, orient='vertical', command=self.settings_canvas.yview)
+        inner = ttk.Frame(self.settings_canvas, padding=2)
+        inner.bind('<Configure>', lambda e: self.settings_canvas.configure(
+            scrollregion=self.settings_canvas.bbox('all')))
+        win = self.settings_canvas.create_window((0, 0), window=inner, anchor='nw')
+        self.settings_canvas.configure(yscrollcommand=vsb.set)
+        self.settings_canvas.bind('<Configure>', lambda e: self.settings_canvas.itemconfigure(
+            win, width=e.width))
+        self.settings_canvas.pack(side='left', fill='both', expand=True)
+        vsb.pack(side='right', fill='y')
+
+        # 定时签到
+        body = self._section(inner, '定时签到')
+        row = ttk.Frame(body)
+        row.pack(fill='x')
+        ttk.Label(row, text='每天').pack(side='left')
+        self.var_time = tk.StringVar(value=DEFAULT_SIGN_TIME)
+        ttk.Entry(row, textvariable=self.var_time, width=7).pack(side='left', padx=6)
+        ttk.Label(row, text='自动签到（北京时间，建议 00:02）').pack(side='left')
+        row2 = ttk.Frame(body)
+        row2.pack(fill='x', pady=(8, 0))
+        self.var_startup = tk.BooleanVar(value=startup_enabled())
+        ttk.Checkbutton(row2, text='开机自动启动面板（登录 Windows 后自动运行）', variable=self.var_startup,
+                        command=self._toggle_startup).pack(side='left')
+        row3 = ttk.Frame(body)
+        row3.pack(fill='x', pady=(6, 0))
+        self.var_catchup = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row3, text='设备启动 / 首次打开面板时自动补签今天还没签的账号',
+                        variable=self.var_catchup).pack(side='left')
+        ttk.Label(body, text='关闭窗口只是收进托盘，签到与补签照常运行；退出请右键托盘图标。',
+                  style='Muted.TLabel').pack(anchor='w', pady=(6, 0))
+
+        # 失败自动补签
+        body = self._section(inner, '失败自动补签')
+        row = ttk.Frame(body)
+        row.pack(fill='x')
+        self.var_retry = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text='启用', variable=self.var_retry).pack(side='left')
+        ttk.Label(row, text='每').pack(side='left', padx=(12, 0))
+        self.var_retry_min = tk.StringVar(value='60')
+        ttk.Entry(row, textvariable=self.var_retry_min, width=5).pack(side='left', padx=4)
+        ttk.Label(row, text='分钟重试，最多').pack(side='left')
+        self.var_retry_max = tk.StringVar(value='6')
+        ttk.Entry(row, textvariable=self.var_retry_max, width=4).pack(side='left', padx=4)
+        ttk.Label(row, text='次，截止').pack(side='left')
+        self.var_deadline = tk.StringVar(value='23:30')
+        ttk.Entry(row, textvariable=self.var_deadline, width=7).pack(side='left', padx=4)
+        self._retry_hint = ttk.Label(body, text='', style='Muted.TLabel',
+                                     wraplength=880, justify='left')
+        self._retry_hint.pack(anchor='w', pady=(6, 0))
+
+        # 推送
+        body = self._section(inner, '推送通知')
+        grid = ttk.Frame(body)
+        grid.pack(fill='x')
+        self.var_qywx = tk.StringVar()
+        self.var_plusplus = tk.StringVar()
+        ttk.Label(grid, text='企业微信机器人 key').grid(row=0, column=0, sticky='e', padx=(0, 4), pady=3)
+        ttk.Entry(grid, textvariable=self.var_qywx, width=40, show='*').grid(
+            row=0, column=1, sticky='w', pady=3)
+        ttk.Label(grid, text='PushPlus token').grid(row=1, column=0, sticky='e', padx=(0, 4), pady=3)
+        ttk.Entry(grid, textvariable=self.var_plusplus, width=40, show='*').grid(
+            row=1, column=1, sticky='w', pady=3)
+
+        # 设备密钥 / WorkBuddy（按平台显示其一）
+        self._device_holder = ttk.Frame(inner)
+        self._device_holder.pack(fill='x')
+
+        card = ttk.LabelFrame(self._device_holder, text='Trae 设备密钥', padding=8)
+        self.trae_device_card = card
+        ttk.Button(card, text='读取本机设备密钥',
+                   command=self.extract_keys).pack(anchor='w')
+        grid = ttk.Frame(card)
+        grid.pack(fill='x', pady=(6, 0))
+        self.var_dev_mid = tk.StringVar()
+        self.var_dev_did = tk.StringVar()
+        self.var_dev_name = tk.StringVar()
+        self.var_dev_model = tk.StringVar()
+        self.var_dev_brand = tk.StringVar()
+        dev_fields = (('machineId', self.var_dev_mid, 22), ('设备号', self.var_dev_did, 18),
+                      ('设备名', self.var_dev_name, 16), ('型号', self.var_dev_model, 14),
+                      ('品牌', self.var_dev_brand, 12))
+        for idx, (label, var, width) in enumerate(dev_fields):
+            r, c = divmod(idx, 3)
+            ttk.Label(grid, text=label).grid(row=r, column=c * 2, sticky='e',
+                                             padx=(0, 4), pady=2)
+            ttk.Entry(grid, textvariable=var, width=width).grid(
+                row=r, column=c * 2 + 1, sticky='w', padx=(0, 12), pady=2)
+        ttk.Label(card, text='设备私钥（PEM）', style='Muted.TLabel').pack(anchor='w', pady=(6, 2))
+        self.txt_dev_key = tk.Text(card, height=3, wrap='char', font=(MONO_FONT, 8))
+        self.txt_dev_key.pack(fill='x')
+        ttk.Label(card, text='设备公钥（PEM）', style='Muted.TLabel').pack(anchor='w', pady=(6, 2))
+        self.txt_dev_pub = tk.Text(card, height=3, wrap='char', font=(MONO_FONT, 8))
+        self.txt_dev_pub.pack(fill='x')
+
+        card = ttk.LabelFrame(self._device_holder, text='WorkBuddy 客户端登录态', padding=8)
+        self.wb_info_card = card
+        ttk.Button(card, text='重新读取本机 WorkBuddy 账号',
+                   command=lambda: self.extract_accounts(False)).pack(anchor='w')
+        self.var_wb_key_status = tk.StringVar(value='at-rest 密钥：启动面板后检查')
+        ttk.Label(card, textvariable=self.var_wb_key_status, style='Muted.TLabel',
+                  wraplength=880, justify='left').pack(anchor='w', pady=(6, 0))
+        ttk.Label(card,
+                  text='登录态位置：~/.workbuddy/auth/workbuddy-desktop.info（国内版）与 '
+                       '~/.workbuddy-ai/auth/workbuddy-desktop-ai.info（国际版）。',
+                  style='Muted.TLabel', wraplength=880, justify='left').pack(anchor='w', pady=(4, 0))
+
+        # 配置与外观
+        body = self._section(inner, '配置与外观')
+        row = ttk.Frame(body)
+        row.pack(fill='x')
+        ttk.Label(row, text='主题').pack(side='left', padx=(0, 6))
+        self.var_theme_choice = tk.StringVar(value=self.theme_name)
+        ttk.Radiobutton(row, text='浅色', value='light', variable=self.var_theme_choice,
+                        command=lambda: self.apply_theme('light')).pack(side='left')
+        ttk.Radiobutton(row, text='深色', value='dark', variable=self.var_theme_choice,
+                        command=lambda: self.apply_theme('dark')).pack(side='left', padx=(6, 0))
+        self.var_theme_now = tk.StringVar(value='当前：浅色')
+        ttk.Label(row, textvariable=self.var_theme_now,
+                  style='Muted.TLabel').pack(side='left', padx=(10, 0))
+        row2 = ttk.Frame(body)
+        row2.pack(fill='x', pady=(8, 0))
+        ttk.Button(row2, text='导出配置…', command=self.export_config).pack(side='left')
+        ttk.Button(row2, text='导入配置…', command=self.import_config).pack(side='left', padx=(6, 0))
+        ttk.Button(row2, text='打开配置文件夹', command=self.open_config_dir).pack(
+            side='left', padx=(6, 0))
+        self.var_cfg_path = tk.StringVar(value='配置文件：%s' % config_file_for(self.vendor))
+        self.var_state_path = tk.StringVar(value='签到状态文件：%s' % state_file_for(self.vendor))
+        ttk.Label(body, textvariable=self.var_cfg_path, style='Muted.TLabel').pack(
+            anchor='w', pady=(8, 0))
+        ttk.Label(body, textvariable=self.var_state_path, style='Muted.TLabel').pack(anchor='w')
+
+        # 机器人接口
+        body = self._section(inner, '机器人接口（AstrBot）')
+        self.var_api_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(body, text='启用机器人接口', variable=self.var_api_enabled).pack(anchor='w')
+        grid = ttk.Frame(body)
+        grid.pack(fill='x', pady=(6, 0))
+        self.var_api_host = tk.StringVar(value='127.0.0.1')
+        self.var_api_port = tk.StringVar(value='8791')
+        self.var_api_token = tk.StringVar(value='')
+        self.var_api_password = tk.StringVar(value='')
+        api_fields = (('监听地址', self.var_api_host, 16, ''),
+                      ('端口', self.var_api_port, 8, ''),
+                      ('接口令牌', self.var_api_token, 24, '*'),
+                      ('通讯密码', self.var_api_password, 24, '*'))
+        for idx, (label, var, width, show) in enumerate(api_fields):
+            r, c = divmod(idx, 2)
+            ttk.Label(grid, text=label).grid(row=r, column=c * 2, sticky='e',
+                                             padx=(0, 4), pady=3)
+            ttk.Entry(grid, textvariable=var, width=width, show=show).grid(
+                row=r, column=c * 2 + 1, sticky='w', padx=(0, 12), pady=3)
+        ttk.Label(body, text='通讯密码至少 8 位，设置后启用 AES-256-GCM 加密通讯；'
+                             '修改后点顶部「保存配置」。',
+                  style='Muted.TLabel').pack(anchor='w', pady=(6, 0))
+
+    def _build_webui_page(self, page):
+        svc = ttk.LabelFrame(page, text='WebUI 服务', padding=6)
+        svc.pack(fill='x')
+        self.var_webui_status = tk.StringVar(value='WebUI 未启用')
+        self.var_webui_enabled = tk.BooleanVar(value=False)
+        row = ttk.Frame(svc)
+        row.pack(fill='x')
+        ttk.Checkbutton(row, text='启用 WebUI 面板', variable=self.var_webui_enabled,
+                        command=self._on_webui_toggle).pack(side='left')
+        ttk.Label(row, textvariable=self.var_webui_status,
+                  style='Muted.TLabel').pack(side='left', padx=(12, 0))
+
+        row2 = ttk.Frame(svc)
+        row2.pack(fill='x', pady=(6, 0))
+        self.var_webui_host = tk.StringVar(value='127.0.0.1')
+        self.var_webui_port = tk.StringVar(value='8792')
+        ttk.Label(row2, text='监听地址').pack(side='left')
+        ttk.Entry(row2, textvariable=self.var_webui_host, width=16).pack(side='left', padx=(4, 12))
+        ttk.Label(row2, text='端口').pack(side='left')
+        ttk.Entry(row2, textvariable=self.var_webui_port, width=7).pack(side='left', padx=(4, 12))
+        ttk.Button(row2, text='保存并应用', command=self._save_webui_config).pack(side='left')
+        ttk.Button(row2, text='打开浏览器', command=self._open_webui_page).pack(
+            side='left', padx=(6, 0))
+
+        self.var_webui_setup = tk.StringVar(value='')
+        ttk.Label(svc, textvariable=self.var_webui_setup, style='Muted.TLabel',
+                  wraplength=840, justify='left').pack(anchor='w', pady=(6, 0))
+
+        users_box = ttk.LabelFrame(page, text='WebUI 用户管理', padding=6)
+        users_box.pack(fill='both', expand=True, pady=(8, 0))
+        bar = ttk.Frame(users_box)
+        bar.pack(fill='x', pady=(0, 6))
+        ttk.Button(bar, text='添加用户', command=self._webui_add_user).pack(side='left')
+        ttk.Button(bar, text='编辑用户', command=self._webui_edit_user).pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text='启用/停用', command=self._webui_toggle_user).pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text='删除用户', command=self._webui_delete_user).pack(side='left', padx=(6, 0))
+        ttk.Button(bar, text='刷新', command=self._refresh_webui_users).pack(side='left', padx=(6, 0))
+        self.var_webui_user_info = tk.StringVar(value='')
+        ttk.Label(bar, textvariable=self.var_webui_user_info,
+                  style='Muted.TLabel').pack(side='right')
+
+        wrap = ttk.Frame(users_box)
+        wrap.pack(fill='both', expand=True)
+        cols = ('username', 'display', 'role', 'enabled', 'last')
+        self.webui_users_tree = ttk.Treeview(wrap, columns=cols, show='headings',
+                                             selectmode='browse', height=4)
+        for cid, text, width, anchor in (
+                ('username', '用户名', 140, 'w'), ('display', '显示名', 140, 'w'),
+                ('role', '角色', 90, 'center'), ('enabled', '状态', 70, 'center'),
+                ('last', '最近登录', 190, 'w')):
+            self.webui_users_tree.heading(cid, text=text)
+            self.webui_users_tree.column(cid, width=width, anchor=anchor,
+                                         stretch=(cid == 'last'))
+        vsb = ttk.Scrollbar(wrap, orient='vertical', command=self.webui_users_tree.yview)
+        self.webui_users_tree.configure(yscrollcommand=vsb.set)
+        self.webui_users_tree.pack(side='left', fill='both', expand=True)
+        vsb.pack(side='right', fill='y')
+        self.webui_users_tree.bind('<Double-1>', lambda e: self._webui_edit_user())
+
+    def _build_log_page(self, page):
+        bar = ttk.Frame(page)
+        bar.pack(fill='x', pady=(0, 6))
+        ttk.Button(bar, text='清空显示', command=self.clear_log).pack(side='left')
+        ttk.Button(bar, text='打开日志文件夹', command=self.open_log_dir).pack(side='left', padx=(6, 0))
+        self.var_autoscroll = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text='自动滚动', variable=self.var_autoscroll).pack(side='right')
+
+        wrap = ttk.Frame(page)
+        wrap.pack(fill='both', expand=True)
+        self.log_text = tk.Text(wrap, height=10, wrap='none', font=(MONO_FONT, 9),
+                                relief='flat', bd=1, state='disabled')
+        vsb = ttk.Scrollbar(wrap, orient='vertical', command=self.log_text.yview)
+        hsb = ttk.Scrollbar(wrap, orient='horizontal', command=self.log_text.xview)
+        self.log_text.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        vsb.pack(side='right', fill='y')
+        hsb.pack(side='bottom', fill='x')
+        self.log_text.pack(side='left', fill='both', expand=True)
 
     def _style_vendor_buttons(self):
-        sw = getattr(self, 'vendor_switch', None)
-        if sw is not None:
-            sw.set_value(self.vendor)
+        if hasattr(self, 'var_vendor'):
+            self.var_vendor.set(self.vendor)
 
     def switch_vendor(self, vendor):
         if vendor not in VENDORS or vendor == self.vendor:
             return
         if self.running or self.extracting or self.web_running or self.switching:
             self.log_ui('有任务在进行，等当前任务结束后再切换平台', 'warn')
-            self.vendor_switch.set_value(self.vendor)
+            self._style_vendor_buttons()
             return
         self.save_config(silent=True)
         self.vendor = vendor
@@ -1689,17 +2546,15 @@ class App(tk.Tk):
 
     def _apply_vendor_view(self):
         name = VENDOR_NAMES[self.vendor]
-        self.title('%s 自动签到 %s' % (name, APP_VERSION))
+        self.title('WorkTrae · %s 自动签到 %s' % (name, APP_VERSION))
         self.var_header_title.set('%s 自动签到' % name)
         if self.vendor == 'workbuddy':
-            self.var_header_sub.set('国内版 / 国际版分组 · 每日定时签到 · 自动补签')
             empty = ('还没有 WorkBuddy 账号', '点上方「读取本机账号」自动读取，或点「添加账号」')
             hint = ('小提示：国内版与国际版按分组分别管理、按版本筛选；「切换到此账号」只重写目标版本客户端的登录态并重启，'
                     '不会把国际版凭据写进国内版，也不会动聊天记录。双击一行可编辑。')
             retry_hint = ('WorkBuddy 失败多为登录态过期或网络抖动；按间隔自动补签，'
                           '截止时间前反复重试。')
         else:
-            self.var_header_sub.set('多账号 · 每日定时签到 · 失败自动补签')
             empty = ('还没有账号', '点上方「读取本机账号」自动读取，或手动添加')
             hint = ('小提示：每个账号必须对应它自己的客户端设备号；'
                     '缺设备号时点「读取本机账号」自动同步。双击一行可编辑。')
@@ -1710,7 +2565,8 @@ class App(tk.Tk):
             self.hint_label.configure(text=hint)
         if hasattr(self, 'wb_region_filter'):
             if self.vendor == 'workbuddy':
-                self.wb_region_filter.pack(anchor='w', padx=(8, 0), pady=(4, 6))
+                if not self.wb_region_filter.winfo_manager():
+                    self.wb_region_filter.pack(in_=self._accounts_left, side='left', padx=(8, 0))
             else:
                 self.wb_region_filter.pack_forget()
         if hasattr(self, 'account_list'):
@@ -1725,7 +2581,7 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
             card = self.wb_info_card if self.vendor == 'workbuddy' else self.trae_device_card
-            card.pack(fill='x', pady=(10, 0))
+            card.pack(fill='x')
         if hasattr(self, 'var_cfg_path'):
             self.var_cfg_path.set('配置文件：%s' % config_file_for(self.vendor))
             self.var_state_path.set('签到状态文件：%s' % state_file_for(self.vendor))
@@ -1735,389 +2591,11 @@ class App(tk.Tk):
             except Exception:
                 self.var_wb_key_status.set('at-rest 密钥：未就绪')
         self._update_chips()
-        if hasattr(self, '_reflow_header'):
-            try:
-                self._reflow_header(self.is_compact())
-            except Exception:
-                pass
-
-    # ---------- 顶部操作栏 ----------
-    def _build_action_bar(self):
-        t = self.t
-        card = Card(self, self, padding=10, radius=14, bg_key='bg')
-        card.pack(fill='x', padx=16, pady=(14, 0))
-        self._bar_card = card
-        bar = card.body
-        self._bar = bar
-        bar.grid_columnconfigure(0, weight=1)
-
-        left = FlowFrame(bar, self, hgap=6, vgap=6, bg_key='card')
-        left.grid(row=0, column=0, sticky='we', padx=(2, 0), pady=(2, 2))
-        self._bar_left = left
-        left.add(RoundButton(left, self, '读取本机账号', lambda: self.extract_accounts(False),
-                             kind='primary', icon=Icons.DOWNLOAD, height=34, padx=11,
-                             font_size=9, bg_key='card'))
-        left.add(RoundButton(left, self, '添加账号', self.add_account, kind='secondary',
-                             icon=Icons.ADD, height=34, padx=10, font_size=9, bg_key='card'))
-        left.add(RoundButton(left, self, '编辑', self.edit_account, kind='secondary',
-                             icon=Icons.EDIT, height=34, padx=10, font_size=9, bg_key='card'))
-        left.add(RoundButton(left, self, '重命名', self.rename_account, kind='secondary',
-                             icon=Icons.RENAME, height=34, padx=10, font_size=9, bg_key='card'))
-        left.add(RoundButton(left, self, '启用/停用', self.toggle_account, kind='secondary',
-                             icon=Icons.POWER, height=34, padx=10, font_size=9, bg_key='card'))
-        left.add(RoundButton(left, self, '刷新', self.refresh_list, kind='secondary',
-                             icon=Icons.REFRESH, height=34, padx=10, font_size=9, bg_key='card'))
-        left.add(RoundButton(left, self, '删除', self.delete_account, kind='danger',
-                             icon=Icons.DELETE, height=34, padx=10, font_size=9, bg_key='card'))
-
-        right = self._frame(bar, 'card')
-        right.grid(row=0, column=1, sticky='e', padx=(0, 2), pady=(2, 2))
-        self._bar_right = right
-        RoundButton(right, self, '保存配置', lambda: self.save_config(), kind='secondary',
-                    icon=Icons.SAVE, height=34, padx=11, font_size=9,
-                    bg_key='card').pack(side='left')
-        self.btn_run = RoundButton(right, self, '立即签到', lambda: self.start_run('手动'),
-                                   kind='primary', icon=Icons.PLAY, height=34, padx=13,
-                                   font_size=9, bg_key='card')
-        self.btn_run.pack(side='left', padx=(8, 0))
-
-    # ---------- 主体 Tab ----------
-    def _build_tabs(self):
-        holder = self._frame(self, 'bg')
-        holder.pack(fill='both', expand=True)
-        self.main_tabs = TabBar(self, holder, bg_key='bg', pad=(0, 4), height=34)
-        self.page_accounts = self.main_tabs.add('accounts', '账号列表', icon=Icons.PEOPLE)
-        self.page_settings = self.main_tabs.add('settings', '设置', icon=Icons.SETTINGS)
-        self.page_log = self.main_tabs.add('log', '运行日志', icon=Icons.DOCUMENT)
-        self._build_accounts_page(self.page_accounts)
-        self._build_settings_page(self.page_settings)
-        self._build_log_page(self.page_log)
-        self.main_tabs.select('accounts')
-
-    # ---------- 账号列表页 ----------
-    def _build_accounts_page(self, page):
-        card = Card(page, self, padding=6, radius=14, bg_key='bg', expand=True)
-        card.pack(fill='both', expand=True, padx=16, pady=(10, 4))
-        self.account_card = card
-        self.wb_region_filter = SegmentedControl(
-            card.body, self, (('all', '全部版本'), ('cn', '国内版'), ('global', '国际版')),
-            'all', command=lambda _v: self.refresh_status(),
-            bg_key='card', height=28, seg_width=78, font_size=9,
-            chip_key='bg_soft', chip_fg_key='text_muted', border_key='border')
-        self.account_list = AccountList(card.body, self,
-                                        on_activate=lambda key: self.edit_account(),
-                                        on_context=self._on_account_context)
-        self.account_list.pack(fill='both', expand=True)
-        self._build_row_menu()
-
-        bottom = self._frame(page, 'bg')
-        bottom.pack(fill='x', padx=18, pady=(4, 2))
-        bottom.grid_columnconfigure(0, weight=1)
-        self._accounts_footer = bottom
-        self.var_live_account = tk.StringVar(value='')
-        self._label(bottom, textvariable=self.var_live_account, fg='muted',
-                    font=(UI_FONT, 8), anchor='w').grid(row=0, column=0, sticky='w')
-        self.var_account_count = tk.StringVar(value='共 0 个账号')
-        self._label(bottom, textvariable=self.var_account_count, fg='muted',
-                    font=(UI_FONT, 9), anchor='e').grid(row=0, column=1, sticky='e', padx=(10, 0))
-        self._show_tokens_box = self._frame(bottom, 'bg')
-        self.var_show_tokens = tk.BooleanVar(value=False)
-        ToggleSwitch(self._show_tokens_box, self, self.var_show_tokens,
-                     command=self.refresh_status, bg_key='bg', width=34,
-                     height=19).pack(side='left')
-        self._label(self._show_tokens_box, '显示凭据', fg='muted', bg='bg',
-                    font=(UI_FONT, 8)).pack(side='left', padx=(6, 0))
-        self._show_tokens_box.grid(row=0, column=2, sticky='e', padx=(12, 0))
-        self.btn_switch = RoundButton(bottom, self, '切换到此账号', self.switch_to_selected,
-                                      kind='soft', icon=Icons.SYNC, height=32, padx=12,
-                                      bg_key='bg')
-        self.btn_switch.grid(row=0, column=3, sticky='e', padx=(10, 0))
-
-        hint_row = self._frame(page, 'bg')
-        hint_row.pack(fill='x', padx=18, pady=(2, 10))
-        self.hint_label = self._label(hint_row, '', fg='text_faint', font=(UI_FONT, 8),
-                                      justify='left')
-        self.hint_label.pack(side='left', fill='x', expand=True)
-        self._register_wrap(self.hint_label)
-
-    # ---------- 设置页 ----------
-    def _build_settings_page(self, page):
-        holder = ScrollFrame(page, self, bg_key='bg')
-        holder.pack(fill='both', expand=True)
-        self._settings_scroll = holder
-        self.settings_tabs = TabBar(self, holder.inner, bg_key='bg', pad=(0, 4),
-                                    height=32, font_size=9)
-        p1 = self.settings_tabs.add('schedule', '定时与补签', icon=Icons.CLOCK)
-        p2 = self.settings_tabs.add('notify', '推送与设备', icon=Icons.SEND)
-        p3 = self.settings_tabs.add('backup', '配置与外观', icon=Icons.SETTINGS)
-        for p in (p1, p2, p3):
-            p.configure(padx=16)
-        self._build_schedule_page(p1)
-        self._build_notify_page(p2)
-        self._build_backup_page(p3)
-        self.settings_tabs.select('schedule')
-
-    def _section(self, parent, title, subtitle='', icon=Icons.CHECK, kind='accent'):
-        card = Card(parent, self, padding=16, radius=14, bg_key='bg')
-        card.pack(fill='x', pady=(10, 0))
-        head = self._frame(card.body, 'card')
-        head.pack(fill='x')
-        IconTile(head, self, icon, size=32, kind=kind, bg_key='card').pack(side='left', padx=(0, 10))
-        col = self._frame(head, 'card')
-        col.pack(side='left', fill='x', expand=True)
-        self._label(col, title, fg='text', bg='card', font=(UI_FONT, 11, 'bold'),
-                    anchor='w').pack(fill='x')
-        if subtitle:
-            lbl = self._label(col, subtitle, fg='muted', bg='card', font=(UI_FONT, 8),
-                              anchor='w', justify='left')
-            lbl.pack(fill='x')
-            self._register_wrap(lbl)
-        body = self._frame(card.body, 'card')
-        body.pack(fill='x', pady=(12, 0))
-        body._card = card
-        card.refresh()
-        return body
-
-    def _field(self, parent, label, variable, width=18, show='', hint=''):
-        box = self._frame(parent, 'card')
-        self._label(box, label, fg='muted', bg='card', font=(UI_FONT, 8)).pack(anchor='w')
-        self._entry(box, variable, width=width, show=show, bg_key='card').pack(fill='x', pady=(4, 0))
-        if hint:
-            self._label(box, hint, fg='text_faint', bg='card',
-                        font=(UI_FONT, 8)).pack(anchor='w', pady=(3, 0))
-        return box
-
-    def _build_schedule_page(self, page):
-        body = self._section(page, '定时签到',
-                             '每天到点自动签到；默认 00:02 跨天首批，排队最少',
-                             Icons.CLOCK)
-        row = self._frame(body, 'card')
-        row.pack(fill='x')
-        self._label(row, '每天', bg='card').pack(side='left')
-        self.var_time = tk.StringVar(value=DEFAULT_SIGN_TIME)
-        self._entry(row, self.var_time, width=7, bg_key='card').pack(side='left', padx=8)
-        self._label(row, '自动签到（北京时间）', bg='card').pack(side='left')
-        self._label(row, '建议 00:02', fg='text_faint', bg='card',
-                    font=(UI_FONT, 8)).pack(side='left', padx=10)
-
-        row2 = self._frame(body, 'card')
-        row2.pack(fill='x', pady=(14, 0))
-        self.var_startup = tk.BooleanVar(value=startup_enabled())
-        self.chk_startup = ToggleSwitch(row2, self, self.var_startup,
-                                        command=self._toggle_startup, bg_key='card')
-        self.chk_startup.pack(side='left')
-        self._label(row2, '开机自动启动面板（推荐，登录后自动打开）', bg='card').pack(
-            side='left', padx=(10, 0))
-
-        row3 = self._frame(body, 'card')
-        row3.pack(fill='x', pady=(12, 0))
-        self.var_catchup = tk.BooleanVar(value=True)
-        ToggleSwitch(row3, self, self.var_catchup, bg_key='card').pack(side='left')
-        self._label(row3, '打开面板时自动补签今天还没签的账号（关窗重开也算）', bg='card').pack(
-            side='left', padx=(10, 0))
-
-        row4 = self._frame(body, 'card')
-        row4.pack(fill='x', pady=(12, 0))
-        hint = self._label(row4, '关闭窗口只是收进托盘，签到与补签照常跑；'
-                                 '真正退出请右键托盘图标选「退出」。',
-                           fg='text_faint', bg='card', font=(UI_FONT, 8), justify='left')
-        hint.pack(anchor='w')
-        self._register_wrap(hint)
-
-        body = self._section(page, '失败自动补签',
-                             '签到未全部完成时按间隔重试，直到截止时间',
-                             Icons.REFRESH, kind='warn')
-        row = self._frame(body, 'card')
-        row.pack(fill='x')
-        self.var_retry = tk.BooleanVar(value=True)
-        ToggleSwitch(row, self, self.var_retry, bg_key='card').pack(side='left')
-        self._label(row, '启用', bg='card').pack(side='left', padx=(8, 14))
-        self._label(row, '每', bg='card').pack(side='left')
-        self.var_retry_min = tk.StringVar(value='60')
-        self._entry(row, self.var_retry_min, width=5, bg_key='card').pack(side='left', padx=6)
-        self._label(row, '分钟重试，最多', bg='card').pack(side='left')
-        self.var_retry_max = tk.StringVar(value='6')
-        self._entry(row, self.var_retry_max, width=4, bg_key='card').pack(side='left', padx=6)
-        self._label(row, '次，截止', bg='card').pack(side='left')
-        self.var_deadline = tk.StringVar(value='23:30')
-        self._entry(row, self.var_deadline, width=7, bg_key='card').pack(side='left', padx=6)
-        self._retry_hint = self._label(body, '', fg='text_faint', bg='card',
-                                       font=(UI_FONT, 8), justify='left')
-        self._retry_hint.pack(anchor='w', pady=(12, 0))
-        self._register_wrap(self._retry_hint)
-
-    def _build_notify_page(self, page):
-        body = self._section(page, '推送通知',
-                             '可选：企业微信机器人 / PushPlus，签到结果同步推送到手机',
-                             Icons.SEND)
-        self.var_qywx = tk.StringVar()
-        self._field(body, '企业微信机器人 key', self.var_qywx, width=30, show='•',
-                    hint='webhook 地址 ?key= 后面那段').pack(fill='x')
-        self.var_plusplus = tk.StringVar()
-        self._field(body, 'PushPlus token', self.var_plusplus, width=30, show='•',
-                    hint='可不填，二选一').pack(fill='x', pady=(12, 0))
-
-        body = self._section(page, '设备密钥',
-                             'Trae 新版续期必需；换机或续期失败（20405）时点「读取本机设备密钥」',
-                             Icons.KEY)
-        self.trae_device_card = body._card
-        top = self._frame(body, 'card')
-        top.pack(fill='x', pady=(0, 10))
-        RoundButton(top, self, '读取本机设备密钥', self.extract_keys, kind='secondary',
-                    icon=Icons.DOWNLOAD, height=32, padx=12, bg_key='card').pack(side='left')
-        self._label(top, '其余情况保持默认即可', fg='text_faint', bg='card',
-                    font=(UI_FONT, 8)).pack(side='left', padx=10)
-
-        self.var_dev_mid = tk.StringVar()
-        self.var_dev_did = tk.StringVar()
-        self.var_dev_name = tk.StringVar()
-        self.var_dev_model = tk.StringVar()
-        self.var_dev_brand = tk.StringVar()
-        grid = FlowFrame(body, self, hgap=14, vgap=10, bg_key='card')
-        grid.pack(fill='x')
-        grid.add(self._field(grid, 'machineId', self.var_dev_mid, width=22))
-        grid.add(self._field(grid, '设备号', self.var_dev_did, width=18))
-        grid.add(self._field(grid, '设备名', self.var_dev_name, width=16))
-        grid.add(self._field(grid, '型号', self.var_dev_model, width=14))
-        grid.add(self._field(grid, '品牌', self.var_dev_brand, width=12))
-
-        for label, attr in (('设备私钥（PEM）', 'txt_dev_key'),
-                            ('设备公钥（PEM）', 'txt_dev_pub')):
-            self._label(body, label, fg='muted', bg='card', font=(UI_FONT, 8)).pack(
-                anchor='w', pady=(10, 3))
-            txt = self._text(body, kind='input', height=2, wrap='char', font=(MONO_FONT, 8))
-            txt.pack(fill='x')
-            setattr(self, attr, txt)
-
-        wb_body = self._section(page, 'WorkBuddy 客户端登录态',
-                                '同时读取国内版（WorkBuddy）与国际版（WorkBuddy AI）',
-                                Icons.GLOBE, kind='info')
-        self.wb_info_card = wb_body._card
-        row = self._frame(wb_body, 'card')
-        row.pack(fill='x')
-        RoundButton(row, self, '重新读取本机 WorkBuddy 账号',
-                    lambda: self.extract_accounts(False), kind='secondary',
-                    icon=Icons.REFRESH, height=32, padx=12, bg_key='card').pack(side='left')
-        self.var_wb_key_status = tk.StringVar(value='at-rest 密钥：启动面板后检查')
-        self._label(wb_body, textvariable=self.var_wb_key_status, fg='muted', bg='card',
-                    font=(UI_FONT, 8), justify='left').pack(anchor='w', pady=(10, 0))
-        wb_hint = self._label(
-            wb_body,
-            '登录态位置：~/.workbuddy/auth/workbuddy-desktop.info（国内版）与 '
-            '~/.workbuddy-ai/auth/workbuddy-desktop-ai.info（国际版）。'
-            '新版客户端 token 以 AES-256-GCM 加密保存，面板只在本机内存中解密，'
-            '密钥通过客户端主程序读取。国内版与国际版在账号列表按版本分组、分别筛选，切换时只写对应版本的登录态。',
-            fg='text_faint', bg='card', font=(UI_FONT, 8), justify='left')
-        wb_hint.pack(anchor='w', pady=(10, 0))
-        self._register_wrap(wb_hint)
-
-    def _build_backup_page(self, page):
-        body = self._section(page, '外观主题', '选择会记住，也可以在右上角一键切换',
-                             Icons.SUN, kind='purple')
-        row = self._frame(body, 'card')
-        row.pack(fill='x')
-        self.var_theme_now = tk.StringVar(value='当前：浅色')
-        self._label(row, textvariable=self.var_theme_now, bg='card').pack(side='left', padx=(0, 14))
-        self._theme_btn_light = RoundButton(row, self, '浅色', lambda: self.apply_theme('light'),
-                                            kind='secondary', icon=Icons.SUN, height=34,
-                                            padx=14, bg_key='card')
-        self._theme_btn_light.pack(side='left')
-        self._theme_btn_dark = RoundButton(row, self, '深色', lambda: self.apply_theme('dark'),
-                                           kind='secondary', icon=Icons.MOON, height=34,
-                                           padx=14, bg_key='card')
-        self._theme_btn_dark.pack(side='left', padx=(8, 0))
-
-        body = self._section(page, '配置备份',
-                             '导出的文件包含账号 token、设备密钥等敏感信息，请只保存在自己的电脑上',
-                             Icons.SAVE, kind='warn')
-        row = self._frame(body, 'card')
-        row.pack(fill='x')
-        RoundButton(row, self, '导出配置…', self.export_config, kind='secondary',
-                    icon=Icons.UPLOAD, height=34, padx=12, bg_key='card').pack(side='left')
-        RoundButton(row, self, '导入配置…', self.import_config, kind='secondary',
-                    icon=Icons.DOWNLOAD, height=34, padx=12, bg_key='card').pack(side='left', padx=(8, 0))
-        RoundButton(row, self, '打开配置文件夹', self.open_config_dir, kind='secondary',
-                    icon=Icons.FOLDER, height=34, padx=12, bg_key='card').pack(side='left', padx=(8, 0))
-        self.var_cfg_path = tk.StringVar(value='配置文件：%s' % config_file_for(self.vendor))
-        self.var_state_path = tk.StringVar(value='签到状态文件：%s' % state_file_for(self.vendor))
-        for var in (self.var_cfg_path, self.var_state_path):
-            label = self._label(body, textvariable=var, fg='text_faint', bg='card',
-                                font=(UI_FONT, 8), justify='left')
-            label.pack(anchor='w', pady=(10, 0))
-            self._register_wrap(label)
-
-    # ---------- 日志页 ----------
-    def _build_log_page(self, page):
-        t = self.t
-        toolbar = self._frame(page, 'bg')
-        toolbar.pack(fill='x', padx=16, pady=(10, 6))
-        RoundButton(toolbar, self, '清空显示', self.clear_log, kind='secondary',
-                    icon=Icons.DELETE, height=32, padx=12, bg_key='bg').pack(side='left')
-        RoundButton(toolbar, self, '打开日志文件夹', self.open_log_dir, kind='secondary',
-                    icon=Icons.FOLDER, height=32, padx=12, bg_key='bg').pack(side='left', padx=(8, 0))
-        right = self._frame(toolbar, 'bg')
-        right.pack(side='right')
-        self.var_autoscroll = tk.BooleanVar(value=True)
-        ToggleSwitch(right, self, self.var_autoscroll, bg_key='bg', width=36,
-                     height=20).pack(side='right')
-        self._label(right, '自动滚动', fg='muted', bg='bg',
-                    font=(UI_FONT, 9)).pack(side='right', padx=(0, 8))
-
-        card = Card(page, self, padding=8, radius=14, fill_key='log_bg',
-                    border_key='border', bg_key='bg', expand=True)
-        card.pack(fill='both', expand=True, padx=16, pady=(0, 12))
-        self.log_card = card
-        term = self._frame(card.body, 'log_bg')
-        term.pack(fill='both', expand=True)
-        bar = self._frame(term, 'log_bg')
-        bar.pack(fill='x', padx=8, pady=(6, 8))
-        for color in ('#FF5F57', '#FEBC2E', '#28C840'):
-            dot = tk.Label(bar, text='●', bg=t['log_bg'], fg=color, font=(UI_FONT, 8))
-            dot.pack(side='left', padx=(0, 4))
-            self._reg(dot, lambda tt, w=dot: w.configure(bg=tt['log_bg']))
-        self.var_log_title = tk.StringVar(value='logs / %s.log' % today_str())
-        title = tk.Label(bar, textvariable=self.var_log_title, bg=t['log_bg'],
-                         fg=t['log_dim'], font=(MONO_FONT, 8))
-        title.pack(side='left', padx=(10, 0))
-        self._reg(title, lambda tt, w=title: w.configure(bg=tt['log_bg'], fg=tt['log_dim']))
-
-        wrap = self._frame(term, 'log_bg')
-        wrap.pack(fill='both', expand=True, padx=2, pady=(0, 2))
-        self.log_text = tk.Text(wrap, height=10, wrap='none', font=(MONO_FONT, 9),
-                                bg=t['log_bg'], fg=t['log_fg'], insertbackground=t['log_fg'],
-                                relief='flat', bd=0, highlightthickness=0, state='disabled',
-                                padx=10, pady=4)
-        vsb = ttk.Scrollbar(wrap, orient='vertical', command=self.log_text.yview)
-        hsb = ttk.Scrollbar(wrap, orient='horizontal', command=self.log_text.xview)
-        self.log_text.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
-        vsb.pack(side='right', fill='y')
-        hsb.pack(side='bottom', fill='x')
-        self.log_text.pack(side='left', fill='both', expand=True)
-        for tag, key in (('ok', 'ok'), ('err', 'err'), ('warn', 'warn'),
-                         ('dim', 'muted'), ('head', 'accent')):
-            self.log_text.tag_configure(tag, foreground=self.t[key])
-        self._reg(self.log_text, lambda tt, w=self.log_text: w.configure(
-            bg=tt['log_bg'], fg=tt['log_fg'], insertbackground=tt['log_fg']))
-
-    def _build_footer(self):
-        wrap = self._frame(self, 'bg')
-        wrap.pack(fill='x', side='bottom')
-        line = tk.Frame(wrap, bg=self.t['separator'], height=1)
-        line.pack(fill='x', padx=16)
-        self._reg(line, lambda t, w=line: w.configure(bg=t['separator']))
-        bar = self._frame(wrap, 'bg')
-        bar.pack(fill='x')
-        self.var_footer = tk.StringVar(value='准备就绪')
-        self._label(bar, textvariable=self.var_footer, fg='muted', bg='bg',
-                    font=(UI_FONT, 9), anchor='w').pack(side='left', padx=18, pady=7)
-        self.var_footer_right = tk.StringVar(value='')
-        self._label(bar, textvariable=self.var_footer_right, fg='warn', bg='bg',
-                    font=(UI_FONT, 9), anchor='e').pack(side='right', padx=18, pady=7)
 
     # ---------- 配置 ----------
     def _read_config(self, vendor='trae'):
         defaults = copy.deepcopy(CONFIG_DEFAULTS if vendor == 'trae' else WORKBUDDY_CONFIG_DEFAULTS)
-        disk = read_json(config_file_for(vendor), {})
+        disk = secure_store.load_config_file(config_file_for(vendor), {})
         if isinstance(disk, dict):
             for key, value in disk.items():
                 if isinstance(value, dict) and isinstance(defaults.get(key), dict):
@@ -2142,6 +2620,14 @@ class App(tk.Tk):
         if not isinstance(defaults.get('ui'), dict):
             defaults['ui'] = {'theme': 'light', 'vendor': 'trae'}
         defaults['ui'].setdefault('theme', 'light')
+        if not isinstance(defaults.get('webui'), dict):
+            defaults['webui'] = dict(CONFIG_DEFAULTS['webui'])
+        defaults['webui'].setdefault('enabled', False)
+        defaults['webui'].setdefault('host', '127.0.0.1')
+        defaults['webui'].setdefault('port', 8792)
+        if not isinstance(defaults.get('api'), dict):
+            defaults['api'] = dict(CONFIG_DEFAULTS['api'])
+        defaults['api'].setdefault('password', '')
         return defaults
 
     def load_config(self, vendor=None):
@@ -2151,7 +2637,7 @@ class App(tk.Tk):
 
     def _write_config_file(self, vendor, cfg):
         try:
-            write_json_atomic(config_file_for(vendor), cfg)
+            secure_store.save_config_file(config_file_for(vendor), cfg)
             return True
         except Exception as e:
             try:
@@ -2166,7 +2652,7 @@ class App(tk.Tk):
         for vendor in VENDORS:
             cfg = self.cfgs[vendor]
             if vendor != self.vendor:
-                for key in ('schedule', 'push', 'api'):
+                for key in ('schedule', 'push', 'api', 'webui'):
                     if isinstance(active.get(key), dict):
                         cfg[key] = copy.deepcopy(active[key])
             cfg.setdefault('ui', {})
@@ -2202,6 +2688,25 @@ class App(tk.Tk):
             deadline_text = CONFIG_DEFAULTS['schedule']['retryDeadline']
 
         defaults = CONFIG_DEFAULTS if self.vendor == 'trae' else WORKBUDDY_CONFIG_DEFAULTS
+        api_host = str(self.var_api_host.get()).strip() or '127.0.0.1'
+        webui_host = str(self.var_webui_host.get()).strip() or '127.0.0.1'
+        host_re = re.compile(r'^[A-Za-z0-9.\-:]{1,64}$')
+        if not host_re.match(api_host):
+            if strict:
+                raise ValueError('机器人接口监听地址格式不正确（例如 127.0.0.1 或 0.0.0.0）')
+            api_host = '127.0.0.1'
+        if not host_re.match(webui_host):
+            if strict:
+                raise ValueError('WebUI 监听地址格式不正确（例如 127.0.0.1 或 0.0.0.0）')
+            webui_host = '127.0.0.1'
+        api_port = int_in(self.var_api_port, 1, 65535, 8791, '机器人接口端口')
+        webui_port = int_in(self.var_webui_port, 1, 65535, 8792, 'WebUI 端口')
+        api_enabled = bool(self.var_api_enabled.get())
+        webui_enabled = bool(self.var_webui_enabled.get())
+        if api_enabled and webui_enabled and api_port == webui_port:
+            if strict:
+                raise ValueError('WebUI 端口不能与机器人接口端口相同')
+            webui_port = 8792 if api_port != 8792 else 8793
         cfg = {
             'version': 1,
             'accounts': [dict(a) for a in self.cfg.get('accounts', [])],
@@ -2218,7 +2723,18 @@ class App(tk.Tk):
                 'catchUp': bool(self.var_catchup.get()),
             },
             'ui': {'theme': self.theme_name, 'vendor': self.vendor},
-            'api': dict(self.cfg.get('api') or defaults['api']),
+            'api': {
+                'enabled': api_enabled,
+                'host': api_host,
+                'port': api_port,
+                'token': self.var_api_token.get().strip(),
+                'password': self.var_api_password.get().strip(),
+            },
+            'webui': {
+                'enabled': webui_enabled,
+                'host': webui_host,
+                'port': webui_port,
+            },
             'lastAutoDate': str(self.cfg.get('lastAutoDate') or ''),
         }
         if self.vendor == 'trae':
@@ -2240,12 +2756,20 @@ class App(tk.Tk):
             if not silent:
                 messagebox.showwarning('配置有误', str(e), parent=self)
             return False
+        old_api = copy.deepcopy(self.cfg.get('api') or {})
+        old_webui = copy.deepcopy(self.cfg.get('webui') or {})
         self.cfg = cfg
         self.cfgs[self.vendor] = cfg
         if not self._write_config_files():
             if not silent:
                 messagebox.showerror('保存失败', '配置写入失败，请检查 config 目录权限。', parent=self)
             return False
+        api_changed = old_api != (cfg.get('api') or {})
+        webui_changed = old_webui != (cfg.get('webui') or {})
+        if api_changed:
+            self._restart_api()
+        if webui_changed:
+            self._restart_webui()
         if not silent:
             self.log_ui('配置已保存（%s 与共享设置已同步到 config/）' % VENDOR_NAMES[self.vendor], 'ok')
             self.var_footer.set('配置已保存 · %s' % bj_now().strftime('%H:%M:%S'))
@@ -2477,16 +3001,6 @@ class App(tk.Tk):
         self._update_chips()
 
     # ---------- 切换客户端账号（冷切换） ----------
-    def _switch_by_name(self, name):
-        for idx, acc in enumerate(self.cfg.get('accounts', [])):
-            if str(acc.get('name') or '') == name or str(acc.get('uid') or '') == name:
-                try:
-                    self.account_list.select_key(str(idx))
-                except Exception:
-                    pass
-                return self.switch_to_selected()
-        messagebox.showwarning('找不到账号', '账号列表里没有「%s」。' % name, parent=self)
-
     def switch_to_selected(self):
         key = self.account_list.get_selected()
         if key is None:
@@ -2733,8 +3247,8 @@ class App(tk.Tk):
 
     def _build_row_menu(self):
         t = self.t
-        self.row_menu = tk.Menu(self, tearoff=0, bg=t['card'], fg=t['text'],
-                                activebackground=t['accent'], activeforeground=t['accent_fg'],
+        self.row_menu = tk.Menu(self, tearoff=0, bg=t['panel'], fg=t['fg'],
+                                activebackground=t['sel'], activeforeground=t['fg'],
                                 bd=0, relief='flat', activeborderwidth=0)
         for label, action in (('重命名备注', self.rename_account),
                               ('编辑凭据…', self.edit_account),
@@ -3410,7 +3924,7 @@ class App(tk.Tk):
         if not path:
             return
         try:
-            write_json_atomic(path, self.cfg)
+            secure_store.save_config_file(path, self.cfg)
             self.log_ui('配置已导出：%s' % path, 'ok')
         except Exception as e:
             messagebox.showerror('导出失败', str(e), parent=self)
@@ -3425,6 +3939,8 @@ class App(tk.Tk):
         if data is None:
             messagebox.showerror('导入失败', '文件不是合法 JSON。', parent=self)
             return
+        if isinstance(data, dict):
+            data = secure_store.unprotect_obj(data)
         if isinstance(data, list):
             data = {'accounts': data}
         if not isinstance(data, dict):
@@ -3539,7 +4055,7 @@ class App(tk.Tk):
                 messagebox.showwarning('没有账号', '请先在「账号列表」读取或添加%s账号。' % label,
                                        parent=self)
                 if vendor == self.vendor:
-                    self.main_tabs.select('accounts')
+                    self.main_tabs.select(self.page_accounts)
             return False
         if vendor == 'workbuddy':
             payload = self.build_workbuddy_config(cfg)
@@ -3971,10 +4487,16 @@ class App(tk.Tk):
         try:
             self._auto_checks()
             self._refresh_api_snapshot()
+            if self.webui_server is not None:
+                self._update_webui_status_label()
         except Exception:
             self.log_ui('调度异常：%s' % traceback.format_exc(limit=1), 'err')
+        # WebUI 开着时加快刷新，让浏览器看到的状态更及时；
         # 缩到托盘后没必要每 15 秒醒一次，后台把心跳拉到 30 秒，省 CPU
-        interval = 30000 if self._is_hidden() else 15000
+        if self.webui_server is not None:
+            interval = 3000
+        else:
+            interval = 30000 if self._is_hidden() else 15000
         self.after(interval, self._tick)
 
     def _is_hidden(self):
@@ -4194,6 +4716,20 @@ class App(tk.Tk):
         text_set(self.txt_dev_key, str(dev.get('keyPem') or ''))
         text_set(self.txt_dev_pub, str(dev.get('pubPem') or ''))
 
+        # 机器人接口与 WebUI 设置
+        api_conf = self.cfg.get('api') or {}
+        self.var_api_enabled.set(bool(api_conf.get('enabled', True)))
+        self.var_api_host.set(str(api_conf.get('host') or '127.0.0.1'))
+        self.var_api_port.set(str(api_conf.get('port') or 8791))
+        self.var_api_token.set(str(api_conf.get('token') or ''))
+        self.var_api_password.set(str(api_conf.get('password') or ''))
+        webui_conf = self.cfg.get('webui') or {}
+        self.var_webui_enabled.set(bool(webui_conf.get('enabled', False)))
+        self.var_webui_host.set(str(webui_conf.get('host') or '127.0.0.1'))
+        self.var_webui_port.set(str(webui_conf.get('port') or 8792))
+        self._update_webui_status_label()
+        self._refresh_webui_users()
+
     # ---------- 生命周期 ----------
     def _on_tk_error(self, exc, value, tb):
         detail = ''.join(traceback.format_exception(exc, value, tb))
@@ -4231,9 +4767,8 @@ class App(tk.Tk):
             self.web_dialog.close()
             self.web_dialog = None
         self.save_config(silent=True)
-        if self.api_server is not None:
-            self.api_server.stop()
-            self.api_server = None
+        self._stop_webui()
+        self._stop_api()
         if self.tray is not None:
             self.tray.destroy()
             self.tray = None

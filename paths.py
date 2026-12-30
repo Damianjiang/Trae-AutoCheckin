@@ -133,4 +133,8 @@ def api_events_file():
     return os.path.join(LOG_DIR, 'api_events.jsonl')
 
 
+def webui_auth_file():
+    return data_path('worktrae_webui.json')
+
+
 ensure_layout()

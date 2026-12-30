@@ -1,6 +1,6 @@
-# Trae / WorkBuddy 自动签到助手（AstrBot 插件）
+# WorkTrae 自动签到助手（AstrBot 插件）
 
-把签到面板接到 QQ 等平台：查状态、远程签到、看账号余额与日志，并把每轮签到结果推到群或私聊。
+把 WorkTrae 签到面板接到 QQ 等平台：查状态、远程签到、看账号余额与日志，并把每轮签到结果推到群或私聊。
 支持 Trae（`/trae`）与 WorkBuddy（`/wb`，别名 `/workbuddy`），两边共用同一份通报订阅、定时与日志。
 
 插件按 **AstrBot v4** 规范编写：继承 `Star` 自动注册（不再使用已废弃的 `@register`），
@@ -8,9 +8,9 @@
 
 ## 前置
 
-面板在跑（托盘常驻即可），接口默认 `127.0.0.1:8791`。跨机使用就在面板 `config/trae_gui_config.json`
-（或 `config/workbuddy_gui_config.json`）里把 `api.host` 改 `0.0.0.0`、设一个 `api.token`，
-本插件填同样的地址和 token。
+面板在跑（托盘常驻即可），接口默认 `127.0.0.1:8791`。跨机使用就在面板「设置 → WebUI 与接口 → 机器人接口」
+里把监听地址改 `0.0.0.0`、设一个接口令牌，本插件填同样的地址、端口与令牌；再填一个相同的「通讯密码」
+即可开启 AES-256-GCM 加密通讯（带时间戳与随机数防重放，明文请求会被面板拒绝）。
 
 ## 安装
 
@@ -54,14 +54,18 @@ Copy-Item -Recurse .\astrbot\astrbot_plugin_trae_checkin "$env:USERPROFILE\.astr
 
 在 AstrBot WebUI 的插件配置里修改：
 
-- `api_base`：面板地址，默认 `http://127.0.0.1:8791`
-- `api_token`：面板设了 token 才需要填（密码框遮罩）
+- `api_host`：WorkTrae 面板地址，默认 `127.0.0.1`
+- `api_port`：面板接口端口，默认 `8791`
+- `api_token`：面板设了接口令牌才需要填（密码框遮罩）
+- `api_password`：通讯密码（密码框遮罩）；填写后自动改用 AES-256-GCM 加密通道，与面板「通讯密码」一致（至少 8 位）；留空为明文
 - `poll_interval`：事件轮询间隔（3~60 秒）
 - `notify_targets`：`/trae sub` 自动写入，一般不手填
 - `only_subscribed`：只允许已开通通报的会话使用指令（默认开）
 - `checkin_anyone`：允许所有人用 `/trae qd` / `/wb qd`；关掉后只有管理员能触发
 - `admin_ids`：额外管理员 ID 列表
 - `max_log_lines`：`log` 默认行数
+
+> 旧版只有 `api_base` 的配置仍可继续使用：插件在没有 `api_host` / `api_port` 时会从 `api_base` 里解析地址与端口。
 
 ## 加账号
 

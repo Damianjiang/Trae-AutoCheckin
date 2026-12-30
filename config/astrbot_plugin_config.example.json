@@ -1,6 +1,8 @@
 {
-  "api_base": "http://127.0.0.1:8791",
+  "api_host": "127.0.0.1",
+  "api_port": 8791,
   "api_token": "",
+  "api_password": "",
   "poll_interval": 10,
   "notify_on_success": true,
   "notify_on_failure": true,
