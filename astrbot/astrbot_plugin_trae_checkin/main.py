@@ -51,7 +51,7 @@ except Exception:  # noqa: BLE001
             SECURE = None
 
 PLUGIN_NAME = "astrbot_plugin_trae_checkin"
-PLUGIN_VERSION = "1.6.3"
+PLUGIN_VERSION = "1.6.4"
 BJ_TZ = timezone(timedelta(hours=8))
 VENDOR_NAMES = {"trae": "Trae", "workbuddy": "WorkBuddy"}
 
@@ -287,8 +287,9 @@ class TraeCheckinPlugin(Star):
             raise ApiError("面板返回 HTTP %s" % status)
         return result
 
-    async def _api(self, path: str, method: str = "GET", payload: dict | None = None) -> dict:
-        return await asyncio.to_thread(self._request, path, method, payload)
+    async def _api(self, path: str, method: str = "GET", payload: dict | None = None,
+                   timeout: int = 6) -> dict:
+        return await asyncio.to_thread(self._request, path, method, payload, timeout)
 
     # ---------- 生命周期 ----------
     async def initialize(self) -> None:
@@ -525,6 +526,15 @@ class TraeCheckinPlugin(Star):
         if not status.get("progress"):
             cmd = "wb" if vendor == "workbuddy" else "trae"
             return "面板刚启动，还没整理出状态，过几秒再发 /%s st。" % cmd
+        # 余额必须向面板实时查询，不能用状态快照里的缓存值
+        try:
+            fresh = await self._api("/api/accounts?vendor=%s&fresh=1" % vendor, timeout=90)
+            fresh_accounts = fresh.get("accounts") or []
+        except ApiError:
+            fresh_accounts = []
+        if fresh_accounts:
+            status = dict(status)
+            status["accounts"] = fresh_accounts
         return self._format_status(status, vendor)
 
     async def _do_checkin(self, event: AstrMessageEvent, vendor: str) -> str:
@@ -571,14 +581,14 @@ class TraeCheckinPlugin(Star):
             return denied
         cmd = "wb" if vendor == "workbuddy" else "trae"
         try:
-            result = await self._api("/api/accounts?vendor=%s" % vendor)
+            result = await self._api("/api/accounts?vendor=%s&fresh=1" % vendor, timeout=90)
         except ApiError as exc:
             return "❌ %s" % exc
         accounts = result.get("accounts") or []
         label = VENDOR_NAMES.get(vendor, vendor)
         if not accounts:
             return "%s 面板里还没有账号。发 /%s add 看怎么加。" % (label, cmd)
-        lines = ["👥 %s 共 %d 个账号：" % (label, len(accounts))]
+        lines = ["👥 %s 共 %d 个账号（余额实时查询）：" % (label, len(accounts))]
         for index, acc in enumerate(accounts[:30], 1):
             icon = {"done": "✅", "pending": "⏳",
                     "cooldown": "🕒", "off": "⏸"}.get(acc.get("state"), "•")
@@ -588,6 +598,8 @@ class TraeCheckinPlugin(Star):
             line = "%d. %s %s · %s" % (index, icon, name, acc.get("stateText") or "")
             if acc.get("credits") not in (None, ""):
                 line += " · 余额 %s" % acc.get("credits")
+            elif acc.get("creditsError"):
+                line += " · 余额%s" % acc.get("creditsError")
             lines.append(line)
         return "\n".join(lines)
 

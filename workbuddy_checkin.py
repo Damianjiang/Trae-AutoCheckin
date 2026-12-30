@@ -436,13 +436,14 @@ def main():
             if live_status is not None:
                 active = _to_bool(live_status.get('active'))
                 done_today = _to_bool(live_status.get('today_checked_in'))
-                after = live_credits if live_credits is not None else rec.get('credits')
+                after = live_credits
                 if not active:
                     result = _base_result(acc, name)
                     result.update(icon='🚫', status='未开放',
-                                  credits=after if after is not None else '-',
+                                  credits=round(float(after), 2) if after is not None else '-',
                                   creditsAfter=round(float(after), 2) if after is not None else None,
-                                  detail='当前没有进行中的签到活动（今日无活动）')
+                                  detail='当前没有进行中的签到活动（今日无活动），%s' % (
+                                      credit_change_text(None, after, None, None) or '积分未知'))
                     _emit(result, lines)
                     results.append(result)
                     continue
@@ -457,6 +458,11 @@ def main():
                                       streak if streak is not None else '-',
                                       rec.get('at') or '-',
                                       credit_change_text(None, after, None, None) or '积分未知'))
+                    if after is not None:
+                        rec = dict(rec)
+                        rec['credits'] = round(float(after), 2)
+                        rec['creditsAfter'] = round(float(after), 2)
+                        mark_done(state, key, rec)
                     _emit(result, lines)
                     results.append(result)
                     continue

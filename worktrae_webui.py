@@ -1189,11 +1189,17 @@ class WorkTraeWebUIServer:
                     if vendor not in (None, 'trae', 'workbuddy', 'all'):
                         return self._json(400, {'ok': False, 'error': 'bad_vendor',
                                                 'message': '未知平台'})
+                    fresh = str((query.get('fresh') or [''])[0] or '').strip().lower() in (
+                        '1', 'true', 'yes', 'on')
                     try:
-                        accounts = server.backend.accounts(vendor)
+                        accounts = server.backend.accounts(vendor, fresh=fresh)
                     except TypeError:
-                        accounts = server.backend.accounts()
+                        try:
+                            accounts = server.backend.accounts(vendor)
+                        except TypeError:
+                            accounts = server.backend.accounts()
                     return self._json(200, {'ok': True, 'vendor': vendor,
+                                            'fresh': fresh,
                                             'accounts': accounts or []})
 
                 if path == '/api/logs' and method == 'GET':

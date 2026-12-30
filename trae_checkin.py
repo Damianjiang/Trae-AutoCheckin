@@ -1728,11 +1728,11 @@ def credits_summary(acc):
         return None
 
 
-def fetch_credits(acc, cache=None):
+def fetch_credits(acc, cache=None, timeout=15):
     """实时查积分，token 过期时续期一次再查；全程失败返回 None。"""
     def query():
         status, text = _post(EP_ENTITLE, ug_headers(acc['accessToken'], ug_device_id(acc)),
-                             '{"require_usage": true}', 15)
+                             '{"require_usage": true}', timeout)
         try:
             return parse_credits(json.loads(text)), status
         except Exception:
@@ -2030,6 +2030,42 @@ def device_report():
         print('✅ 全部账号的签到设备号都可用')
 
 
+def live_status_and_credits(acc, cache):
+    """实时复核签到状态与当前积分（按需续期 token）。
+
+    返回 (checked_in, credits, enable, error)；查询失败对应项为 None。
+    """
+    if not acc.get('accessToken'):
+        if not acc.get('refreshToken'):
+            return None, None, None, '无可用 token'
+        ok, msg = ensure_token(acc, cache)
+        if not ok:
+            return None, None, None, '续期失败：%s' % msg
+    try:
+        acc['checkinDeviceId'] = checkin_device_id(acc, acc.get('deviceId', ''))
+        checked, _reward, enable, code, _raw = status_of(
+            acc['accessToken'], acc['checkinDeviceId'])
+    except Exception as exc:                                # noqa: BLE001
+        return None, None, None, '状态查询异常：%s' % exc
+    if code in AUTH_FAIL_CODES and acc.get('refreshToken'):
+        ok, msg = ensure_token(acc, cache)
+        if not ok:
+            return None, None, None, '续期失败：%s' % msg
+        try:
+            acc['checkinDeviceId'] = checkin_device_id(acc, acc.get('deviceId', ''))
+            checked, _reward, enable, code, _raw = status_of(
+                acc['accessToken'], acc['checkinDeviceId'])
+        except Exception as exc:                            # noqa: BLE001
+            return None, None, None, '状态查询异常：%s' % exc
+    try:
+        balance = fetch_credits(acc, cache)
+    except Exception:                                       # noqa: BLE001
+        balance = None
+    if checked is None:
+        return None, balance, enable, '状态查询失败（code=%s）' % code
+    return checked, balance, enable, ''
+
+
 def main():
     if '--check-devices' in sys.argv:
         device_report()
@@ -2043,24 +2079,64 @@ def main():
     state = load_state()
     for acc in accounts:
         key = _acct_key(acc)
+        name = acc.get('_name') or acc.get('name') or key
         rec = (state.get('done') or {}).get(key)
         if rec:
-            results.append({'name': acc.get('_name') or acc.get('name') or key,
-                            'uid': acc.get('uid', '-'), 'icon': '☑️', 'status': '已签到',
-                            'credits': rec.get('credits', '-'),
-                            'credits_before': rec.get('credits_before'),
-                            'credits_after': rec.get('credits_after'),
-                            'credits_delta': rec.get('credits_delta'),
-                            'gained': rec.get('gained'),
-                            'detail': '今日已完成（%s），跳过请求' % rec.get('at', '-')})
-            print('☑️  [%s] 今日已签到，跳过' % (acc.get('_name') or acc.get('name') or key))
+            # 本地 done 只是加速标记：汇报前必须回查上游实时状态与余额，
+            # 绝不能把上一轮记录里的旧积分当成本次结果回放给群/面板。
+            checked, balance, enable, err = live_status_and_credits(acc, cache)
+            credit_num = round(float(balance), 2) if balance is not None else None
+            credit_text = _fmt(credit_num) if credit_num is not None else '余额查询失败'
+            if checked is True:
+                results.append({'name': name, 'uid': acc.get('uid', '-'), 'icon': '☑️',
+                                'status': '已签到',
+                                'credits': credit_num if credit_num is not None else '-',
+                                'credits_before': None,
+                                'credits_after': credit_num,
+                                'credits_delta': None,
+                                'gained': None,
+                                'detail': '今日已签到（%s 已完成），当前积分 %s（实时）' % (
+                                    rec.get('at', '-'), credit_text)})
+                if credit_num is not None:
+                    rec = dict(rec)
+                    rec['credits'] = credit_num
+                    rec['credits_after'] = credit_num
+                    mark_done(key, rec)
+                print('☑️  [%s] 今日已签到（实时复核），积分 %s' % (name, credit_text))
+                continue
+            if checked is False and enable is False:
+                results.append({'name': name, 'uid': acc.get('uid', '-'), 'icon': '🚫',
+                                'status': '未开放',
+                                'credits': credit_num if credit_num is not None else '-',
+                                'credits_before': None,
+                                'credits_after': credit_num,
+                                'credits_delta': None,
+                                'gained': None,
+                                'detail': '该账号未开放签到（enable=false），当前积分 %s（实时）'
+                                          % credit_text})
+                print('🚫 [%s] 未开放签到（实时复核），积分 %s' % (name, credit_text))
+                continue
+            if checked is None:
+                results.append({'name': name, 'uid': acc.get('uid', '-'), 'icon': '☑️',
+                                'status': '已签到',
+                                'credits': credit_num if credit_num is not None else '-',
+                                'credits_before': None,
+                                'credits_after': credit_num,
+                                'credits_delta': None,
+                                'gained': None,
+                                'detail': '今日已完成（%s，本地记录）；实时复核未成功：%s；'
+                                          '当前积分 %s' % (rec.get('at', '-'),
+                                                            err or '状态查询失败', credit_text)})
+                print('☑️  [%s] 今日已完成（本地记录，实时复核失败），积分 %s'
+                      % (name, credit_text))
+                continue
+            print('🔄 [复核] %s 上游显示今日未签到，重新检查' % name)
+        left = cooldown_gate(acc)
+        if left > 0:
+            print('⏳ [冷却] %s 9074 冷却中，还剩 %d 分钟，本轮跳过'
+                  % (name, (left + 59) // 60))
         else:
-            left = cooldown_gate(acc)
-            if left > 0:
-                print('⏳ [冷却] %s 9074 冷却中，还剩 %d 分钟，本轮跳过'
-                      % (acc.get('_name') or acc.get('name') or key, (left + 59) // 60))
-            else:
-                pending.append(acc)
+            pending.append(acc)
     if not pending:
         if any(cooldown_left(_acct_key(a)) > 0 for a in accounts):
             print('⏳ 全部待签账号都在冷却中，等冷却到点由 cron 补签')

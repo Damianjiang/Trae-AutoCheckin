@@ -382,11 +382,17 @@ class TraeApiServer:
 
         if path == '/api/accounts' and method == 'GET':
             vendor = str((query.get('vendor') or [''])[0] or '').strip() or None
+            fresh = str((query.get('fresh') or [''])[0] or '').strip().lower() in (
+                '1', 'true', 'yes', 'on')
             try:
-                accounts = self.backend.accounts(vendor)
+                accounts = self.backend.accounts(vendor, fresh=fresh)
             except TypeError:
-                accounts = self.backend.accounts()
-            return 200, {'ok': True, 'vendor': vendor, 'accounts': accounts}
+                try:
+                    accounts = self.backend.accounts(vendor)
+                except TypeError:
+                    accounts = self.backend.accounts()
+            return 200, {'ok': True, 'vendor': vendor, 'fresh': fresh,
+                         'accounts': accounts}
 
         if path == '/api/schedule':
             if method == 'GET':

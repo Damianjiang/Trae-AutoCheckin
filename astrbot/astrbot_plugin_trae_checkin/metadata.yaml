@@ -1,6 +1,6 @@
 name: astrbot_plugin_trae_checkin
 author: Damianjiang
-version: "1.6.3"
+version: "1.6.4"
 desc: |-
   WorkTrae 自动签到面板的助手插件：通过面板接口（可配置地址、端口与通讯密码加密通讯）远程触发签到、查看状态与账号余额、读取运行日志，并在每轮签到结束后把结果通报到订阅的群聊或私聊。
 display_name: WorkTrae 自动签到助手

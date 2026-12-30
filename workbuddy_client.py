@@ -730,7 +730,7 @@ def _jwt_payload(token):
         return {}
 
 
-def billing_request(account, paths, body='{}', method='POST'):
+def billing_request(account, paths, body='{}', method='POST', timeout=None):
     """依次尝试计费基址 / 路径，遇到网关错误（404/405/5xx/非 JSON）才换下一个。"""
     region = account.get('region') or region_of(account.get('domain'))
     bases = billing_bases(region, account.get('domain'))
@@ -739,7 +739,8 @@ def billing_request(account, paths, body='{}', method='POST'):
         for path in paths:
             try:
                 http, text = _http(base + path, method=method,
-                                   headers=_api_headers(account), body=body)
+                                   headers=_api_headers(account), body=body,
+                                   timeout=timeout or JSON_TIMEOUT)
             except Exception as exc:
                 last = exc
                 continue
@@ -865,13 +866,13 @@ def _parse_old_credits(data):
     return None
 
 
-def fetch_credits(account, cache=None):
+def fetch_credits(account, cache=None, timeout=None):
     """当前可用积分（优先新版 summary，回退旧版资源包求和）；失败返回 None。"""
     def lookup():
         # 0) 企业成员：limitNum - credit
         if str(account.get('enterpriseId') or '').strip():
             try:
-                answer = billing_request(account, (ENTERPRISE_CREDITS_PATH,))
+                answer = billing_request(account, (ENTERPRISE_CREDITS_PATH,), timeout=timeout)
                 if answer.http == 401:
                     return None, True
                 if answer.http < 400 and answer.code in (0, None, 200):
@@ -886,7 +887,7 @@ def fetch_credits(account, cache=None):
                 pass
         # 1) 新版聚合接口（不带 /v2）；WAF 拒绝时回退旧接口
         try:
-            answer = billing_request(account, (CREDITS_SUMMARY_PATH,))
+            answer = billing_request(account, (CREDITS_SUMMARY_PATH,), timeout=timeout)
             if answer.http == 401:
                 return None, True
             if answer.http < 400 and answer.code in (0, None, 200):
@@ -897,7 +898,7 @@ def fetch_credits(account, cache=None):
             pass
         # 2) 旧版资源包接口（/v2 与不带 v2 都试）
         try:
-            answer = billing_request(account, CREDITS_OLD_PATHS)
+            answer = billing_request(account, CREDITS_OLD_PATHS, timeout=timeout)
             if answer.http == 401:
                 return None, True
             if answer.http < 400 and answer.code in (0, None, 200):

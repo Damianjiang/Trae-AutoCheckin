@@ -93,7 +93,7 @@ except Exception:                                    # noqa: BLE001
     WEBUI = None
 
 APP_TITLE = 'WorkTrae'
-APP_VERSION = 'v1.6.3'
+APP_VERSION = 'v1.6.4'
 
 BJ_TZ = timezone(timedelta(hours=8))   # 与 trae_checkin.py 的北京时间保持一致
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -1966,21 +1966,137 @@ class App(tk.Tk):
         with self._api_lock:
             return copy.deepcopy(self._api_snapshot)
 
-    def accounts(self, vendor=None):
+    def accounts(self, vendor=None, fresh=False):
         snap = self.status()
         vendor = vendor or snap.get('vendor') or self.vendor
         if vendor == 'all':
             out = []
             for name in VENDORS:
-                for item in (snap.get('vendors') or {}).get(name, {}).get('accounts') or []:
+                entries = ((snap.get('vendors') or {}).get(name, {}) or {}).get('accounts') or []
+                if fresh and entries:
+                    entries = self._with_live_credits(name, entries)
+                for item in entries:
                     row = dict(item)
                     row['vendor'] = name
                     row['vendorLabel'] = VENDOR_NAMES[name]
                     out.append(row)
             return out
         if vendor != (snap.get('vendor') or self.vendor):
-            return ((snap.get('vendors') or {}).get(vendor, {}) or {}).get('accounts') or []
-        return snap.get('accounts') or []
+            items = ((snap.get('vendors') or {}).get(vendor, {}) or {}).get('accounts') or []
+        else:
+            items = snap.get('accounts') or []
+        if fresh and items:
+            items = self._with_live_credits(vendor, items)
+        return items
+
+    def _with_live_credits(self, vendor, items):
+        """实时查询余额后覆盖列表里的缓存值；查不到就留空，不回放旧余额。"""
+        live_rows = self._live_credits(vendor)
+        values = {row['key']: row['value'] for row in live_rows}
+        out = []
+        for item in items:
+            row = dict(item)
+            key = acct_key(row)
+            if key in values:
+                value = values[key]
+                if value is None:
+                    row['credits'] = None
+                    row['creditsError'] = '查询失败'
+                else:
+                    row['credits'] = round(float(value), 2)
+                    row.pop('creditsError', None)
+            else:
+                row['credits'] = None
+            out.append(row)
+        if live_rows:
+            self.msgq.put(('credits_live', {'vendor': vendor, 'values': live_rows}))
+        return out
+
+    def _live_credits(self, vendor):
+        """实时查询该平台每个账号当前积分（HTTP 线程调用，不碰 Tk 控件）。
+
+        返回 [{'key', 'uid', 'name', 'value'}]；查询失败 value 为 None。
+        """
+        cfg = self.cfgs.get(vendor) or {}
+        try:
+            accounts = [copy.deepcopy(a) for a in (cfg.get('accounts') or [])
+                        if isinstance(a, dict)]
+        except Exception:                                    # noqa: BLE001
+            accounts = []
+        rows = [{'key': acct_key(acc), 'uid': str(acc.get('uid') or ''),
+                 'name': acc.get('name'), 'value': None} for acc in accounts]
+        if not accounts:
+            return rows
+        import contextlib
+        import io
+        deadline = time.monotonic() + 25
+        if vendor == 'workbuddy':
+            if WB is None:
+                return rows
+            cache = WB.load_cache()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    WB.apply_cache(accounts, cache)
+            except Exception:                                # noqa: BLE001
+                pass
+            for row, acc in zip(rows, accounts):
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        row['value'] = WB.fetch_credits(acc, cache, timeout=6)
+                except Exception:                            # noqa: BLE001
+                    row['value'] = None
+            return rows
+        try:
+            import trae_checkin as checkin
+            cache = checkin.load_cache()
+        except Exception:                                    # noqa: BLE001
+            return rows
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                checkin.apply_cache(accounts, cache)
+        except Exception:                                    # noqa: BLE001
+            pass
+        for row, acc in zip(rows, accounts):
+            if time.monotonic() >= deadline:
+                break
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    row['value'] = checkin.fetch_credits(acc, cache, timeout=6)
+            except Exception:                                # noqa: BLE001
+                row['value'] = None
+        return rows
+
+    def _on_live_credits(self, payload):
+        """把接口实时查到的余额与续期后的 token 合并回面板配置（界面线程）。"""
+        vendor = payload.get('vendor') or self.vendor
+        cfg = self.cfgs.get(vendor) or {}
+        by_key = {acct_key(a): a for a in (cfg.get('accounts') or [])}
+        changed = False
+        for item in payload.get('values') or []:
+            value = item.get('value')
+            if value is None:
+                continue
+            acc = by_key.get(str(item.get('key') or ''))
+            if acc is None:
+                continue
+            try:
+                value = round(float(value), 2)
+            except (TypeError, ValueError):
+                continue
+            if acc.get('credits') != value or str(acc.get('creditsDate') or '') != today_str():
+                acc['credits'] = value
+                acc['creditsDate'] = today_str()
+                changed = True
+        if changed:
+            if vendor == self.vendor:
+                self.save_config(silent=True)
+                self.refresh_status()
+            else:
+                self._write_config_file(vendor, cfg)
+        self._sync_tokens_from_cache(vendor)
+        self._refresh_api_snapshot()
 
     def schedule(self):
         return self.status().get('schedule') or {}
@@ -4232,6 +4348,7 @@ class App(tk.Tk):
             self.refresh_status()
             self.save_config(silent=True)      # 把最新积分存进配置，下次先用缓存
             self._sync_tokens_from_cache(vendor)
+            self._refresh_api_snapshot()
             self.var_footer.set('积分已刷新 · %s' % bj_now().strftime('%H:%M:%S'))
             self.log_ui('积分已刷新并写入缓存', 'dim')
         else:
@@ -4678,6 +4795,8 @@ class App(tk.Tk):
                     self._on_switch_done(payload)
                 elif kind == 'credits':
                     self._on_credits(payload)
+                elif kind == 'credits_live':
+                    self._on_live_credits(payload)
                 elif kind == 'tray_show':
                     self._show_window()
                 elif kind == 'tray_run':
